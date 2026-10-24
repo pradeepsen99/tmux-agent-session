@@ -88,13 +88,25 @@ def test_score_session_stays_stale_without_matching_signals() -> None:
     assert rec.matched_process is None
 
 
-def test_pane_requires_user_feedback_detects_prompt_text() -> None:
-    assert cli.pane_requires_user_feedback(
-        ["\x1b[31mWaiting for user input\x1b[0m", "Continue?"]
-    )
-    assert cli.pane_requires_user_feedback(["Session is requiring user feedback"])
-    assert cli.pane_requires_user_feedback(["approval required before running command"])
+SELECTION_PROMPT = ["Allow command?", "\x1b[36m› 1. Yes, proceed\x1b[0m", "  2. No"]
+
+
+def test_pane_requires_user_feedback_detects_selection_menu() -> None:
+    assert cli.pane_requires_user_feedback(SELECTION_PROMPT)
     assert not cli.pane_requires_user_feedback(["tests passed", "idle"])
+
+
+def test_pane_requires_user_feedback_ignores_request_wording() -> None:
+    assert not cli.pane_requires_user_feedback(
+        ["Waiting for user input", "Do you want to proceed?", "Continue?"]
+    )
+    assert not cli.pane_requires_user_feedback(["approval required before running command"])
+
+
+def test_pane_requires_user_feedback_ignores_numbered_lists_without_cursor() -> None:
+    lines = ["  Next steps:", "  1. Paste the secrets.", "  2. Redeploy staging."]
+
+    assert not cli.pane_requires_user_feedback(lines)
 
 
 def test_classify_pane_activity_updates_status_and_reason() -> None:
@@ -110,12 +122,12 @@ def test_classify_pane_activity_updates_status_and_reason() -> None:
     )
 
     cli.classify_pane_activity(
-        [rec], lambda _rec, _limit: ["Agent needs user feedback"]
+        [rec], lambda _rec, _limit: SELECTION_PROMPT
     )
 
     assert rec.status == "waiting"
     assert rec.requires_user_feedback is True
-    assert "tmux pane appears to be waiting for user feedback" in rec.reasons
+    assert "tmux pane is showing a selection prompt" in rec.reasons
 
 
 def test_classify_pane_activity_captures_duplicate_panes_once() -> None:
@@ -137,7 +149,7 @@ def test_classify_pane_activity_captures_duplicate_panes_once() -> None:
 
     def preview(rec: cli.SessionRecord, _limit: int) -> list[str]:
         calls.append(rec.session_id)
-        return ["Agent needs user feedback"]
+        return SELECTION_PROMPT
 
     cli.classify_pane_activity([first, second], preview)
 
@@ -303,3 +315,66 @@ def test_classify_pane_activity_marks_quiet_active_panes_idle() -> None:
 
     assert rec.status == "idle"
     assert rec.requires_user_feedback is False
+
+
+def test_pane_requires_user_feedback_detects_claude_question_dialog() -> None:
+    lines = [
+        "  and then show you the diff before anything is accepted.",
+        BOX,
+        "←  ☐ Step 1  ☐ Origin  ☐ AI keys  ✔ Submit  →",
+        "│ Approve step 1: create the Railway `demo` environment, with no deploy?",
+        "❯ 1. Approve step 1",
+        "  2. Not yet",
+        "  3. Type something.",
+        BOX,
+        "  4. Chat about this",
+        "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+    ]
+
+    assert cli.pane_requires_user_feedback(lines)
+
+
+def test_pane_requires_user_feedback_ignores_dialog_text_in_agent_output() -> None:
+    lines = [
+        "⏺ The dialog footer reads:",
+        "  Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+        BOX,
+        "❯ ",
+        BOX,
+    ]
+
+    assert not cli.pane_requires_user_feedback(lines)
+
+
+def test_pane_requires_user_feedback_ignores_prompts_in_scrollback() -> None:
+    lines = SELECTION_PROMPT + [f"  output line {i}" for i in range(30)]
+
+    assert not cli.pane_requires_user_feedback(lines)
+
+
+def test_pane_requires_user_feedback_ignores_prompt_words_above_input_box() -> None:
+    lines = [
+        "  The permission prompt (Do you want to proceed?) was already caught.",
+        "  Everything is still uncommitted. Want me to commit it?",
+        "✻ Worked for 1m 15s · done 6:41 PM",
+        BOX,
+        "❯ ",
+        BOX,
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent",
+    ]
+
+    assert not cli.pane_requires_user_feedback(lines)
+
+
+def test_pane_requires_user_feedback_detects_permission_dialog() -> None:
+    lines = [
+        "⏺ Bash(rm -rf build)",
+        BOX,
+        " Bash command",
+        "   rm -rf build",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+    ]
+
+    assert cli.pane_requires_user_feedback(lines)

@@ -325,7 +325,7 @@ def test_build_records_marks_sessions_waiting_for_feedback(monkeypatch) -> None:
     monkeypatch.setattr(
         cli,
         "capture_tmux_pane_preview",
-        lambda _rec, _limit: ["Waiting for user response"],
+        lambda _rec, _limit: ["Allow command?", "› 1. Yes", "  2. No"],
     )
 
     args = argparse.Namespace(

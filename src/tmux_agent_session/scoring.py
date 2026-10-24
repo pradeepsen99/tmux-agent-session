@@ -10,29 +10,23 @@ from .session_files import normalize_cwd
 
 
 ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-FEEDBACK_PROMPT_PATTERNS = [
-    re.compile(
-        r"\b(?:requir(?:e|es|ing|ed)|needs?)\s+(?:user\s+)?"
-        r"(?:feedback|input|response|approval|confirmation)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\bwaiting\s+for\s+(?:user\s+)?"
-        r"(?:feedback|input|response|approval|confirmation)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:approval|confirmation|permission)\s+(?:required|needed)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\b(?:approve|confirm|continue|proceed)\?\s*$", re.IGNORECASE),
-    re.compile(r"\bdo you want to\b", re.IGNORECASE),
-    re.compile(r"\bpress\s+(?:enter|return|y|n|yes|no)\b", re.IGNORECASE),
-]
+# "Needs you" means the agent is presenting a selection prompt (a question
+# with choices, or a permission request), never that its text sounds like a
+# request. A prompt is a cursor on a numbered option, e.g. "❯ 1. Yes" in
+# Claude Code or "› 1. Yes, proceed" in Codex, plus at least one more option.
+SELECTED_OPTION_LINE = re.compile(r"^\s*[❯›▶]\s*\d+\.\s+\S")
+OPTION_LINE = re.compile(r"^\s*(?:[❯›▶]\s*)?\d+\.\s+\S")
+SELECTION_TAIL_LINES = 25
+# Footer of Claude Code's question and permission dialogs, e.g.
+# "Enter to select · Tab/Arrow keys to navigate · Esc to cancel". Anchored to
+# the line start so the same words inside agent output don't match.
+DIALOG_FOOTER = re.compile(r"^ ?(?:Enter to select|Esc to cancel)\b")
 # Codex, OpenCode, and older Claude Code builds show an interrupt hint while working.
 WORKING_HINT = re.compile(r"\besc\s+(?:to\s+)?interrupt\b", re.IGNORECASE)
 ACTIVITY_TAIL_LINES = 15
 INPUT_BOX_BORDER = re.compile(r"^─{10,}$")
+# First line inside the input box: "❯ " prompt, or "! " in bash mode.
+PROMPT_INPUT_LINE = re.compile(r"^[❯!](?:\s|$)")
 # Claude Code spinner, e.g. "✽ Hatching… (16s · ↓ 1.2k tokens)". Once a turn
 # ends it becomes "✻ Crunched for 1m 28s", which has no ellipsis.
 SPINNER_LINE = re.compile(r"^[^\s\w]\s+\w[\w\s'-]*…\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b")
@@ -45,10 +39,16 @@ def strip_ansi(text: str) -> str:
 
 
 def pane_requires_user_feedback(lines: list[str]) -> bool:
-    text = "\n".join(strip_ansi(line).strip() for line in lines if line.strip())
-    if not text:
+    """True only when the pane is showing a selection prompt for the user."""
+    cleaned = _clean_lines(lines)
+    if not cleaned or _has_prompt_input_box(cleaned):
         return False
-    return any(pattern.search(text) for pattern in FEEDBACK_PROMPT_PATTERNS)
+    tail = cleaned[-SELECTION_TAIL_LINES:]
+    if any(DIALOG_FOOTER.match(line) for line in tail):
+        return True
+    if not any(SELECTED_OPTION_LINE.match(line) for line in tail):
+        return False
+    return sum(bool(OPTION_LINE.match(line)) for line in tail) >= 2
 
 
 def age_minutes(ts: float | None) -> float | None:
@@ -119,6 +119,20 @@ def _input_box_borders(lines: list[str]) -> tuple[int, int] | None:
     return borders[-2], borders[-1]
 
 
+def _has_prompt_input_box(lines: list[str]) -> bool:
+    """True when Claude Code's normal input box (not a dialog) is on screen.
+
+    Claude Code swaps the input box for its question and permission dialogs, so
+    a visible input box means nothing is waiting on the user, whatever the
+    agent's last message says.
+    """
+    box = _input_box_borders(lines)
+    if box is None or box[1] - box[0] < 2:
+        return False
+    first = lines[box[0] + 1]
+    return bool(PROMPT_INPUT_LINE.match(first)) and not SELECTED_OPTION_LINE.match(first)
+
+
 def pane_is_working(lines: list[str]) -> bool:
     cleaned = _clean_lines(lines)
     if not cleaned:
@@ -176,7 +190,7 @@ def classify_pane_activity(
             continue
         rec.requires_user_feedback = True
         rec.status = "waiting"
-        reason = "tmux pane appears to be waiting for user feedback"
+        reason = "tmux pane is showing a selection prompt"
         if reason not in rec.reasons:
             rec.reasons.append(reason)
 
