@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from tmux_agent_session import cli
 from tmux_agent_session import processes
 
@@ -108,42 +110,83 @@ def test_detect_processes_recognizes_cursor_agent_and_skips_worker(monkeypatch) 
     assert chat_id in procs[0].session_ids
 
 
-def test_detect_processes_recognizes_claude_and_enriches_session_id(monkeypatch) -> None:
+def test_detect_processes_recognizes_claude_and_enriches_session_id(
+    monkeypatch, fake_claude_agents
+) -> None:
     session_id = "558557db-f4d3-46fe-901d-470c3ef7ad77"
     ps_output = " 300 1 ttys017 00:06 claude\n"
-    agents_json = (
+    fake_claude_agents.output = (
         '[{"pid": 300, "cwd": "/repo", "kind": "interactive", '
         f'"sessionId": "{session_id}", "status": "busy"}}]'
     )
-
-    def fake_run_command(cmd: list[str]) -> str:
-        if cmd[:1] == ["claude"]:
-            return agents_json
-        return ps_output
-
-    monkeypatch.setattr(processes, "run_command", fake_run_command)
+    monkeypatch.setattr(processes, "run_command", lambda _cmd: ps_output)
 
     procs = processes.detect_processes()
 
+    assert fake_claude_agents.commands == [["claude", "agents", "--json"]]
     assert [proc.pid for proc in procs] == [300]
     assert procs[0].tool == "claude"
     assert procs[0].session_ids == [session_id]
     assert procs[0].cwd == "/repo"
 
 
-def test_detect_processes_skips_claude_agents_call_without_claude(monkeypatch) -> None:
-    ps_output = " 100 1 ttys001 01:02 codex --session abc123\n"
-
+def test_detect_processes_starts_claude_agents_before_ps(
+    monkeypatch, fake_claude_agents
+) -> None:
     def fake_run_command(cmd: list[str]) -> str:
-        if cmd[:1] == ["claude"]:
-            raise AssertionError("claude agents --json should not be invoked")
-        return ps_output
+        assert fake_claude_agents.commands, "claude agents should already be running"
+        return " 300 1 ttys017 00:06 claude\n"
 
     monkeypatch.setattr(processes, "run_command", fake_run_command)
+
+    processes.detect_processes()
+
+    assert fake_claude_agents.collected
+
+
+def test_detect_processes_discards_claude_agents_without_claude(
+    monkeypatch, fake_claude_agents
+) -> None:
+    ps_output = " 100 1 ttys001 01:02 codex --session abc123\n"
+    monkeypatch.setattr(processes, "run_command", lambda _cmd: ps_output)
 
     procs = processes.detect_processes()
 
     assert [proc.tool for proc in procs] == ["codex"]
+    assert not fake_claude_agents.collected
+    assert fake_claude_agents.cancelled
+
+
+def test_detect_processes_ignores_its_own_claude_agents_lookup(
+    monkeypatch, fake_claude_agents
+) -> None:
+    fake_claude_agents.pid = 400
+    ps_output = "\n".join(
+        [
+            " 300 1 ttys017 00:06 claude",
+            " 400 99 ?? 00:00 claude agents --json",
+            " 401 400 ?? 00:00 claude agents --json",
+        ]
+    )
+    monkeypatch.setattr(processes, "run_command", lambda _cmd: ps_output)
+
+    procs = processes.detect_processes()
+
+    assert [proc.pid for proc in procs] == [300]
+
+
+def test_detect_processes_cancels_claude_agents_when_ps_fails(
+    monkeypatch, fake_claude_agents
+) -> None:
+    def failing_run_command(_cmd: list[str]) -> str:
+        raise RuntimeError("ps exploded")
+
+    monkeypatch.setattr(processes, "run_command", failing_run_command)
+
+    with pytest.raises(RuntimeError):
+        processes.detect_processes()
+
+    assert fake_claude_agents.cancelled
 
 
 def test_normalize_cwd_expands_home_and_resolves_path(tmp_path: Path) -> None:

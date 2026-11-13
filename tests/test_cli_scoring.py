@@ -378,3 +378,17 @@ def test_pane_requires_user_feedback_detects_permission_dialog() -> None:
     ]
 
     assert cli.pane_requires_user_feedback(lines)
+
+
+def test_pane_is_working_handles_renamed_session_border() -> None:
+    lines = [
+        "✽ Ideating… (7m 6s · ↓ 36.2k tokens)",
+        "  ⎿  Tip: Running multiple Claude sessions? Use /color and /rename",
+        "─" * 40 + " openapi-typed-frontend-client ─",
+        "❯ ",
+        BOX,
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent",
+    ]
+
+    assert cli.pane_is_working(lines)
+    assert not cli.pane_requires_user_feedback(lines)

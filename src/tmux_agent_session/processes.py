@@ -5,8 +5,11 @@ import re
 import shlex
 from pathlib import Path
 
-from .commands import run_command
+from .commands import BackgroundCommand, run_command, start_command
 from .models import ProcessInfo
+
+
+CLAUDE_AGENTS_COMMAND = ["claude", "agents", "--json"]
 
 
 SESSION_ID_PATTERNS = [
@@ -125,7 +128,29 @@ def extract_session_ids(command: str) -> list[str]:
 
 
 def detect_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
-    ps_output = run_command(["ps", "-axo", "pid=,ppid=,tty=,etime=,command="])
+    # `claude agents --json` is the slowest lookup, so run it alongside `ps`
+    # rather than after it, and kill it if no Claude process turns up.
+    claude_agents = start_command(CLAUDE_AGENTS_COMMAND)
+    try:
+        processes = _parse_ps_processes(
+            run_command(["ps", "-axo", "pid=,ppid=,tty=,etime=,command="]),
+            resolve_cwd=resolve_cwd,
+            ignored_pid=claude_agents.pid,
+        )
+        enrich_claude_sessions(processes, claude_agents)
+    finally:
+        claude_agents.cancel()
+    return processes
+
+
+def _parse_ps_processes(
+    ps_output: str, resolve_cwd: bool, ignored_pid: int | None
+) -> list[ProcessInfo]:
+    """Parse agent processes from ``ps`` output.
+
+    ``ignored_pid`` (and its direct children) are skipped so the concurrently
+    running ``claude agents --json`` lookup is not reported as a Claude session.
+    """
     processes: list[ProcessInfo] = []
     for line in ps_output.splitlines():
         line = line.rstrip()
@@ -135,6 +160,8 @@ def detect_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
         if len(parts) != 5:
             continue
         pid, ppid, tty, etime, command = parts
+        if ignored_pid is not None and str(ignored_pid) in (pid, ppid):
+            continue
         lowered_command = command.lower()
         if (
             "codex" not in lowered_command
@@ -176,20 +203,17 @@ def detect_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
                 session_ids=extract_session_ids(command),
             )
         )
-
-    enrich_claude_sessions(processes)
     return processes
 
 
-def claude_live_sessions() -> dict[int, dict]:
-    """Map pid -> live session entry from ``claude agents --json``.
+def claude_live_sessions(output: str) -> dict[int, dict]:
+    """Map pid -> live session entry from ``claude agents --json`` output.
 
     Claude does not place a session id on its command line, so this is the only
     reliable bridge from a running ``claude`` process to its session id. Returns
-    an empty mapping when the command is unavailable or its output is not the
+    an empty mapping when the command was unavailable or its output is not the
     expected JSON array.
     """
-    output = run_command(["claude", "agents", "--json"])
     if not output or not output.strip():
         return {}
     try:
@@ -209,17 +233,19 @@ def claude_live_sessions() -> dict[int, dict]:
     return sessions
 
 
-def enrich_claude_sessions(processes: list[ProcessInfo]) -> None:
+def enrich_claude_sessions(
+    processes: list[ProcessInfo], claude_agents: BackgroundCommand
+) -> None:
     """Fill in session ids (and cwd) for detected ``claude`` processes.
 
-    Only invokes ``claude agents --json`` when at least one claude process is
-    present, so there is no startup cost when Claude is not running.
+    Only waits on the ``claude agents --json`` lookup when at least one claude
+    process is present; otherwise the caller discards it unread.
     """
     claude_procs = [proc for proc in processes if proc.tool == "claude"]
     if not claude_procs:
         return
 
-    sessions = claude_live_sessions()
+    sessions = claude_live_sessions(claude_agents.result())
     if not sessions:
         return
 

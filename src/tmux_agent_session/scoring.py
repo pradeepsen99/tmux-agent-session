@@ -24,7 +24,9 @@ DIALOG_FOOTER = re.compile(r"^ ?(?:Enter to select|Esc to cancel)\b")
 # Codex, OpenCode, and older Claude Code builds show an interrupt hint while working.
 WORKING_HINT = re.compile(r"\besc\s+(?:to\s+)?interrupt\b", re.IGNORECASE)
 ACTIVITY_TAIL_LINES = 15
-INPUT_BOX_BORDER = re.compile(r"^─{10,}$")
+# Renamed sessions (/rename) embed the name in the top border:
+# "──────── openapi-typed-frontend-client ─".
+INPUT_BOX_BORDER = re.compile(r"^─{10,}(?:\s.*\s─+)?$")
 # First line inside the input box: "❯ " prompt, or "! " in bash mode.
 PROMPT_INPUT_LINE = re.compile(r"^[❯!](?:\s|$)")
 # Claude Code spinner, e.g. "✽ Hatching… (16s · ↓ 1.2k tokens)". Once a turn
