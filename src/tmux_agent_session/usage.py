@@ -1,4 +1,4 @@
-"""Rolling Claude Code token usage with estimated API cost from transcripts."""
+"""Rolling Claude Code and Antigravity (agy) token usage with estimated API cost from transcripts."""
 from __future__ import annotations
 
 import datetime as dt
@@ -6,7 +6,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .session_cache import fingerprint
 
@@ -52,21 +52,44 @@ CLAUDE_PRICES: dict[str, ModelPrice] = {
     "claude-haiku-5-5": ModelPrice(0.10, 0.50, 0.01),
     "claude-haiku-4-5": ModelPrice(1.00, 5.00, 0.10),
 }
-# Claude Haiku 5.5 bills prompts over 100K tokens at a higher tier.
+# Google Gemini API list prices as of 2026-11. Effort/variant suffixes such as
+# gemini-4-neon-high and gemini-4-neon-xhigh resolve via prefix matching.
+GEMINI_PRICES: dict[str, ModelPrice] = {
+    "gemini-4-argon": ModelPrice(4.00, 20.00, 0.20),
+    "gemini-4-carbon": ModelPrice(4.00, 20.00, 0.20),
+    "gemini-4-neon": ModelPrice(3.00, 15.00, 0.15),
+    "gemini-4-hydrogen": ModelPrice(1.50, 7.50, 0.075),
+    "gemini-3.8-flash": ModelPrice(0.75, 3.75, 0.075),
+    "gemini-3.7-flash": ModelPrice(0.75, 3.75, 0.075),
+    "gemini-3.5-flash-lite": ModelPrice(0.30, 2.50, 0.03),
+    "gemini-3.1-pro": ModelPrice(2.00, 12.00, 0.20),
+    "gemini-3.1-flash-lite": ModelPrice(0.25, 1.50, 0.025),
+    "gemini-3-pro": ModelPrice(2.00, 12.00, 0.20),
+    "gemini-3-flash": ModelPrice(0.50, 3.00, 0.05),
+    "gemini-2.5-pro": ModelPrice(1.25, 10.00, 0.125),
+    "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, 0.01),
+    "gemini-2.5-flash": ModelPrice(0.30, 2.50, 0.03),
+}
+MODEL_PRICES: dict[str, ModelPrice] = {**CLAUDE_PRICES, **GEMINI_PRICES}
+# Models that bill prompts above a token threshold at a higher tier.
 LONG_CONTEXT_PRICES: dict[str, tuple[int, ModelPrice]] = {
     "claude-haiku-5-5": (100_000, ModelPrice(0.50, 2.50, 0.05)),
+    "gemini-3.1-pro": (200_000, ModelPrice(4.00, 18.00, 0.40)),
+    "gemini-3-pro": (200_000, ModelPrice(4.00, 18.00, 0.40)),
+    "gemini-2.5-pro": (200_000, ModelPrice(2.50, 15.00, 0.25)),
 }
 # Fast mode (Opus 5 / Opus 5.5) runs at 2x standard rates.
 FAST_MODE_MULTIPLIER = 2.0
 
 
 def _price_key(model: str) -> str | None:
-    matches = [key for key in CLAUDE_PRICES if model == key or model.startswith(key + "-")]
+    normalized = model.strip().lower().removeprefix("models/")
+    matches = [key for key in MODEL_PRICES if normalized == key or normalized.startswith(key + "-")]
     return max(matches, key=len) if matches else None
 
 
 def _int(value: Any) -> int:
-    return value if isinstance(value, int) and value > 0 else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +102,7 @@ class UsageEntry:
     cache_read_tokens: int
     output_tokens: int
     fast: bool = False
+    tool: str = "claude"
 
     @classmethod
     def from_usage(cls, timestamp: float, model: str, usage: dict[str, Any]) -> UsageEntry:
@@ -98,6 +122,20 @@ class UsageEntry:
             cache_read_tokens=_int(usage.get("cache_read_input_tokens")),
             output_tokens=_int(usage.get("output_tokens")),
             fast=usage.get("speed") == "fast",
+            tool="claude",
+        )
+
+    @classmethod
+    def from_agy_entry(cls, timestamp: float, model: str, item: dict[str, Any]) -> UsageEntry:
+        return cls(
+            timestamp=timestamp,
+            model=model,
+            input_tokens=_int(item.get("input_tokens")),
+            cache_write_5m_tokens=_int(item.get("cache_write_tokens")),
+            cache_write_1h_tokens=0,
+            cache_read_tokens=_int(item.get("cache_read_tokens")),
+            output_tokens=_int(item.get("output_tokens")),
+            tool="agy",
         )
 
     @property
@@ -108,7 +146,7 @@ class UsageEntry:
         key = _price_key(self.model)
         if key is None:
             return None
-        price = CLAUDE_PRICES[key]
+        price = MODEL_PRICES[key]
         long_context = LONG_CONTEXT_PRICES.get(key)
         if long_context is not None and self.prompt_tokens > long_context[0]:
             price = long_context[1]
@@ -157,7 +195,7 @@ def _parse_timestamp(raw: Any) -> float | None:
 
 
 def read_usage_entries(path: Path) -> dict[tuple[str, str], UsageEntry]:
-    """Map (message id, request id) -> usage for each assistant response in a transcript.
+    """Map (message id, request id) -> usage for each assistant response in a Claude transcript.
 
     Claude writes one line per content block, each repeating the message's usage,
     so entries are keyed to count every response once (the last line wins).
@@ -191,6 +229,40 @@ def read_usage_entries(path: Path) -> dict[tuple[str, str], UsageEntry]:
     return entries
 
 
+def read_agy_usage_entries(path: Path) -> dict[tuple[str, str], UsageEntry]:
+    """Read per-turn token usage from an Antigravity (agy) transcript.jsonl file."""
+    entries: dict[tuple[str, str], UsageEntry] = {}
+    file_key = f"agy:{path}"
+    try:
+        with path.open("rb") as f:
+            for line_no, line in enumerate(f):
+                if b'"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(item, dict) or item.get("type") != "PLANNER_RESPONSE":
+                    continue
+                model = item.get("model")
+                raw_created_at = item.get("created_at")
+                timestamp = _parse_timestamp(raw_created_at)
+                if not isinstance(model, str) or not model.strip() or timestamp is None:
+                    continue
+                model = model.strip()
+                if model.startswith("<"):
+                    continue
+                entry = UsageEntry.from_agy_entry(timestamp, model, item)
+                if entry.prompt_tokens == 0 and entry.output_tokens == 0:
+                    continue
+                step_index = item.get("step_index")
+                step_id = str(step_index) if isinstance(step_index, int) and not isinstance(step_index, bool) else f"line:{line_no}"
+                entries[(file_key, f"{step_id}:{raw_created_at}")] = entry
+    except OSError:
+        return {}
+    return entries
+
+
 def _recent_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
     for base in base_paths:
         try:
@@ -205,11 +277,30 @@ def _recent_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[P
                 continue
 
 
+def _recent_agy_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
+    """Yield recently modified agy transcript.jsonl files without traversing chunks or full copies."""
+    for base in base_paths:
+        brain = base / "brain"
+        root = brain if brain.is_dir() else base
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            candidate = child / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                if candidate.stat().st_mtime >= cutoff:
+                    yield candidate
+            except OSError:
+                continue
+
+
 @dataclass(frozen=True)
 class DailyUsage:
     day: dt.date
     totals: UsageTotals
     models: dict[str, UsageTotals] = field(default_factory=dict)
+    tools: dict[str, UsageTotals] = field(default_factory=dict)
 
 
 @dataclass
@@ -218,32 +309,45 @@ class UsageReport:
 
     window: UsageTotals
     days: list[DailyUsage]
+    tools: dict[str, UsageTotals] = field(default_factory=dict)
 
 
-class ClaudeUsageTracker:
-    """Totals Claude usage over a rolling window and recent days, re-reading only transcripts that changed."""
+class UsageTracker:
+    """Totals Claude and agy usage over a rolling window and recent days, re-reading only changed transcripts."""
 
     def __init__(
         self,
-        base_paths: list[Path],
+        claude_paths: list[Path] | None = None,
+        agy_paths: list[Path] | None = None,
         window_seconds: int = USAGE_WINDOW_SECONDS,
         history_days: int = USAGE_HISTORY_DAYS,
     ) -> None:
-        self.base_paths = base_paths
+        self.claude_paths = list(claude_paths or [])
+        self.agy_paths = list(agy_paths or [])
         self.window_seconds = window_seconds
         self.history_days = history_days
         self.file_cache: dict[Path, tuple[tuple | None, dict[tuple[str, str], UsageEntry]]] = {}
 
+    def _read_cached(
+        self,
+        path: Path,
+        reader: Callable[[Path], dict[tuple[str, str], UsageEntry]],
+        live_cache: dict[Path, tuple[tuple | None, dict[tuple[str, str], UsageEntry]]],
+    ) -> dict[tuple[str, str], UsageEntry]:
+        stamp = fingerprint(path)
+        cached = self.file_cache.get(path)
+        entries = cached[1] if cached is not None and stamp is not None and cached[0] == stamp else reader(path)
+        live_cache[path] = (stamp, entries)
+        return entries
+
     def _entries(self, cutoff: float) -> Iterable[UsageEntry]:
         merged: dict[tuple[str, str], UsageEntry] = {}
         live_cache: dict[Path, tuple[tuple | None, dict[tuple[str, str], UsageEntry]]] = {}
-        for path in _recent_transcripts(self.base_paths, cutoff):
-            stamp = fingerprint(path)
-            cached = self.file_cache.get(path)
-            entries = cached[1] if cached is not None and stamp is not None and cached[0] == stamp else read_usage_entries(path)
-            live_cache[path] = (stamp, entries)
+        for path in _recent_transcripts(self.claude_paths, cutoff):
             # Resumed or forked sessions copy earlier responses into new files.
-            merged.update(entries)
+            merged.update(self._read_cached(path, read_usage_entries, live_cache))
+        for path in _recent_agy_transcripts(self.agy_paths, cutoff):
+            merged.update(self._read_cached(path, read_agy_usage_entries, live_cache))
         self.file_cache = live_cache
         return merged.values()
 
@@ -255,6 +359,7 @@ class ClaudeUsageTracker:
         history_start = dt.datetime.combine(first_day, dt.time()).timestamp()
 
         window = UsageTotals()
+        window_tools: dict[str, UsageTotals] = {}
         days = {
             first_day + dt.timedelta(days=offset): DailyUsage(first_day + dt.timedelta(days=offset), UsageTotals())
             for offset in range((today - first_day).days + 1)
@@ -262,11 +367,31 @@ class ClaudeUsageTracker:
         for entry in self._entries(min(window_start, history_start)):
             if entry.timestamp >= window_start:
                 window.add(entry)
+                window_tools.setdefault(entry.tool, UsageTotals()).add(entry)
             day = days.get(dt.datetime.fromtimestamp(entry.timestamp).date())
             if day is not None:
                 day.totals.add(entry)
                 day.models.setdefault(entry.model, UsageTotals()).add(entry)
-        return UsageReport(window, list(days.values()))
+                day.tools.setdefault(entry.tool, UsageTotals()).add(entry)
+        return UsageReport(window, list(days.values()), window_tools)
 
     def totals(self, now: float | None = None) -> UsageTotals:
         return self.report(now).window
+
+
+class ClaudeUsageTracker(UsageTracker):
+    """Backwards-compatible tracker for Claude transcripts."""
+
+    def __init__(
+        self,
+        base_paths: list[Path],
+        window_seconds: int = USAGE_WINDOW_SECONDS,
+        history_days: int = USAGE_HISTORY_DAYS,
+    ) -> None:
+        super().__init__(
+            claude_paths=base_paths,
+            agy_paths=[],
+            window_seconds=window_seconds,
+            history_days=history_days,
+        )
+        self.base_paths = self.claude_paths

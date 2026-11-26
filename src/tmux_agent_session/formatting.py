@@ -155,9 +155,9 @@ def display_cwd(rec: SessionRecord) -> str | None:
     return Path(cwd).name or cwd
 
 
-SESSION_VIEWS = ("directory", "recent")
-DEFAULT_SESSION_VIEW = "directory"
-SESSION_VIEW_LABELS = {"directory": "By directory", "recent": "Last used"}
+SESSION_VIEWS = ("recent", "directory")
+DEFAULT_SESSION_VIEW = "recent"
+SESSION_VIEW_LABELS = {"recent": "Last used", "directory": "By directory"}
 
 
 def record_cwd(rec: SessionRecord) -> str | None:

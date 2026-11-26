@@ -40,7 +40,16 @@ from .session_cache import fingerprint
 from .session_details import load_session_details
 from .tmux import focus_tmux_pane, tmux_target
 from .usage import DailyUsage, UsageReport, UsageTotals
-from .usage_view import day_row, day_scale, format_token_count, model_breakdown, usage_footnote, usage_overview
+from .usage_view import (
+    day_row,
+    day_scale,
+    format_cost,
+    format_token_count,
+    model_breakdown,
+    tool_label,
+    usage_footnote,
+    usage_overview,
+)
 
 
 PICKER_COLUMNS = ("Directory", "Status", "Tool", "Target", "Model")
@@ -264,7 +273,7 @@ def summary_text(records: list[SessionRecord]) -> Text:
 
 
 def usage_text(totals: UsageTotals | None) -> Text:
-    text = Text("Claude 24h  ", style=MUTED)
+    text = Text("Usage 24h  ", style=MUTED)
     if totals is None:
         text.append("…", style=MUTED)
         return text
@@ -276,14 +285,24 @@ def usage_text(totals: UsageTotals | None) -> Text:
     return text
 
 
-def usage_tooltip(totals: UsageTotals) -> str:
+def usage_tooltip(totals: UsageTotals, tools: dict[str, UsageTotals] | None = None) -> str:
     lines = [
         f"Input        {totals.input_tokens:>14,}",
         f"Cache write  {totals.cache_write_tokens:>14,}",
         f"Cache read   {totals.cache_read_tokens:>14,}",
         f"Output       {totals.output_tokens:>14,}",
-        "Estimated at Anthropic API list prices.",
     ]
+    if tools:
+        active = [
+            (tool, tool_totals)
+            for tool, tool_totals in sorted(tools.items(), key=lambda item: item[1].total_tokens, reverse=True)
+            if tool_totals.total_tokens
+        ]
+        for tool, tool_totals in active:
+            lines.append(
+                f"{tool_label(tool):<12} {format_token_count(tool_totals.total_tokens):>6} tokens  {format_cost(tool_totals.cost)}"
+            )
+    lines.append("Estimated at API list prices.")
     if totals.unpriced_models:
         lines.append("* Not priced: " + ", ".join(sorted(totals.unpriced_models)))
     return "\n".join(lines)
@@ -446,7 +465,7 @@ class SessionPickerApp(App[int]):
             return
         usage = self.query_one("#usage", Static)
         usage.update(usage_text(report.window))
-        usage.tooltip = usage_tooltip(report.window)
+        usage.tooltip = usage_tooltip(report.window, report.tools)
         self.replace_usage_report(report)
 
     def replace_usage_report(self, report: UsageReport) -> None:

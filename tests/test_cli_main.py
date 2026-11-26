@@ -17,6 +17,7 @@ def test_build_arg_parser_defaults() -> None:
     assert args.recent_hours == 12
     assert args.json is False
     assert args.pick is False
+    assert args.view == "recent"
     assert args.include_stale is False
 
 
@@ -417,20 +418,49 @@ def test_main_dispatches_to_picker(monkeypatch) -> None:
     assert cli.main() == 7
 
 
+def test_main_picker_wires_claude_and_agy_usage_paths(monkeypatch, tmp_path) -> None:
+    seen: list[tuple[list, list]] = []
+
+    class FakeTracker:
+        def __init__(self, claude_paths=None, agy_paths=None):
+            seen.append((list(claude_paths or []), list(agy_paths or [])))
+
+        def report(self):
+            return None
+
+    claude_dir = tmp_path / "claude"
+    agy_dir = tmp_path / "agy"
+    monkeypatch.setattr(cli, "UsageTracker", FakeTracker)
+    monkeypatch.setattr(cli, "run_picker", lambda records, **kwargs: 0)
+
+    for argv, expected in (
+        (["tas", "--pick", "--claude-dir", str(claude_dir), "--agy-dir", str(agy_dir)], ([claude_dir], [agy_dir])),
+        (["tas", "--pick", "--tool", "agy", "--claude-dir", str(claude_dir), "--agy-dir", str(agy_dir)], ([], [agy_dir])),
+        (["tas", "--pick", "--tool", "claude", "--claude-dir", str(claude_dir), "--agy-dir", str(agy_dir)], ([claude_dir], [])),
+    ):
+        monkeypatch.setattr(cli.sys, "argv", argv)
+        assert cli.main() == 0
+        assert seen[-1] == expected
+
+
 
 def test_main_passes_view_to_picker_and_table(monkeypatch, capsys) -> None:
     views: list[str] = []
     monkeypatch.setattr(cli, "build_records", lambda _args: [])
     monkeypatch.setattr(cli, "run_picker", lambda records, **kwargs: views.append(kwargs["view"]) or 0)
-    monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick", "--view", "recent"])
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick", "--view", "directory"])
     assert cli.main() == 0
     monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick"])
     assert cli.main() == 0
-    assert views == ["recent", "directory"]
+    assert views == ["directory", "recent"]
 
-    monkeypatch.setattr(cli.sys, "argv", ["tas", "--view", "recent"])
+    monkeypatch.setattr(cli.sys, "argv", ["tas"])
     assert cli.main() == 0
     assert "View: Last used" in capsys.readouterr().out
+
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--view", "directory"])
+    assert cli.main() == 0
+    assert "View: By directory" in capsys.readouterr().out
 
     monkeypatch.setattr(cli.sys, "argv", ["tas", "--view", "bogus"])
     with pytest.raises(SystemExit):

@@ -75,7 +75,7 @@ from .tmux import (
     focus_tmux_pane,
     tmux_target,
 )
-from .usage import ClaudeUsageTracker
+from .usage import ClaudeUsageTracker, UsageTracker
 
 
 _PICKER_EXPORTS = {
@@ -256,7 +256,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--view",
         choices=SESSION_VIEWS,
         default=DEFAULT_SESSION_VIEW,
-        help="how to list sessions: grouped by directory, or a flat list by most recently used "
+        help="how to list sessions: a flat list by most recently used, or grouped by directory "
         "(toggle with v in the picker)",
     )
     p.add_argument(
@@ -282,7 +282,9 @@ def main() -> int:
         parser.error("--pick, --json, and --status are mutually exclusive")
 
     if args.pick:
-        usage = ClaudeUsageTracker([args.claude_dir])
+        claude_paths = [args.claude_dir] if args.tool != "agy" else []
+        agy_paths = [args.agy_dir] if args.tool != "claude" else []
+        usage = UsageTracker(claude_paths=claude_paths, agy_paths=agy_paths)
         return run_picker(
             [], records_callback=lambda: build_records(args), usage_callback=usage.report, view=args.view
         )

@@ -169,7 +169,7 @@ def test_print_table_groups_directories_and_renders_labels_literally() -> None:
         rec.metadata["summary"] = f"row-{index}"
     console = Console(width=160)
     with console.capture() as capture:
-        cli.print_table(records, console=console)
+        cli.print_table(records, console=console, view="directory")
     output = capture.get()
     assert "[red]alpha" in output
     assert output.count("zeta") == 1
@@ -196,7 +196,7 @@ def test_recent_view_lists_by_last_used_without_directory_headings() -> None:
 
     console = Console(width=160)
     with console.capture() as capture:
-        cli.print_table(records, console=console, view="recent")
+        cli.print_table(records, console=console)
     output = capture.get()
     assert "View: Last used" in output
     assert "DIRECTORY" in output

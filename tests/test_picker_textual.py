@@ -194,6 +194,7 @@ def test_picker_groups_directories_and_focuses_the_displayed_record() -> None:
             records,
             focus_callback=lambda rec: focused.append(rec.session_id) or True,
             details_callback=lambda rec: {"title": rec.session_id},
+            view="directory",
         )
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
@@ -223,10 +224,11 @@ def test_picker_cycles_between_directory_and_last_used_views() -> None:
         for rec, cwd, last_write in zip(records, ["/tmp/zeta", "/tmp/alpha", "/tmp/zeta"], [100.0, 200.0, 300.0]):
             rec.cwd = cwd
             rec.last_write = last_write
-        app = cli.SessionPickerApp(records, details_callback=lambda _rec: {}, view="recent")
+        app = cli.SessionPickerApp(records, details_callback=lambda _rec: {})
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
             table = app.query_one("#sessions")
+            assert app.view == "recent"
             assert "View: Last used" in str(app.query_one("#heading").content)
             assert [rec.session_id for rec in app.records] == ["z-new", "a-mid", "z-old"]
             assert not any(option.disabled for option in table.options)

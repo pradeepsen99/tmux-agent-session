@@ -172,6 +172,37 @@ def token_split(totals: UsageTotals) -> Text:
     return split
 
 
+def tool_label(tool: str) -> str:
+    return {"claude": "Claude", "agy": "agy"}.get(tool, tool)
+
+
+def sum_tool_totals(days: Iterable[DailyUsage]) -> dict[str, UsageTotals]:
+    by_tool: dict[str, list[UsageTotals]] = {}
+    for day in days:
+        for tool, totals in day.tools.items():
+            by_tool.setdefault(tool, []).append(totals)
+    return {tool: sum_totals(items) for tool, items in by_tool.items()}
+
+
+def tool_breakdown_line(tool_totals: dict[str, UsageTotals]) -> Text | None:
+    active = [
+        (tool, totals)
+        for tool, totals in sorted(tool_totals.items(), key=lambda item: item[1].total_tokens, reverse=True)
+        if totals.total_tokens
+    ]
+    if not active:
+        return None
+    line = Text()
+    for index, (tool, totals) in enumerate(active):
+        if index:
+            line.append("   ·   ", style=MUTED)
+        line.append(f"{tool_label(tool)} ", style=MUTED)
+        line.append(format_token_count(totals.total_tokens), style="bold")
+        line.append(" ", style=MUTED)
+        line.append(format_cost(totals.cost), style=COST_STYLE)
+    return line
+
+
 def model_breakdown(day: DailyUsage | None, today: dt.date | None = None) -> Group:
     if day is None:
         return Group(Text("No day selected.", style=MUTED))
@@ -179,7 +210,7 @@ def model_breakdown(day: DailyUsage | None, today: dt.date | None = None) -> Gro
     if today and day.day >= today - dt.timedelta(days=1):
         title.append(day.day.strftime("  %a %b %d"), style=MUTED)
     if not day.models:
-        return Group(title, Text(""), Text("No Claude usage on this day.", style=MUTED))
+        return Group(title, Text(""), Text("No usage on this day.", style=MUTED))
 
     day_tokens = day.totals.total_tokens
     summary = Text(f"{format_token_count(day_tokens)} tokens", style="bold")
@@ -206,16 +237,20 @@ def model_breakdown(day: DailyUsage | None, today: dt.date | None = None) -> Gro
 
 def usage_overview(report: UsageReport) -> Group:
     history = sum_totals(day.totals for day in report.days)
-    return Group(
+    parts: list = [
         summary_tiles(report.days),
         Text(""),
-        Text(f"Claude tokens per day · last {len(report.days)} days", style=MUTED),
+        Text(f"Tokens per day · last {len(report.days)} days", style=MUTED),
         token_legend(history),
-    )
+    ]
+    by_tool = tool_breakdown_line(sum_tool_totals(report.days))
+    if by_tool is not None:
+        parts.append(by_tool)
+    return Group(*parts)
 
 
 def usage_footnote(report: UsageReport) -> Text:
-    footnote = Text("Estimated at Anthropic API list prices · days in local time", style=MUTED)
+    footnote = Text("Estimated at API list prices · days in local time", style=MUTED)
     unpriced = sum_totals(day.totals for day in report.days).unpriced_models
     if unpriced:
         footnote.append("\n* Not priced: " + ", ".join(sorted(unpriced)), style=MUTED)

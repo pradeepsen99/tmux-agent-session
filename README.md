@@ -114,16 +114,16 @@ List active or recent sessions with the Rich-rendered table output:
 uv run tmux-agent-session
 ```
 
-The printed list and interactive picker group sessions alphabetically by working directory, preserving session priority within each group. Directories with matching names show full paths; sessions without a known directory appear last.
+By default, the printed list and interactive picker show a flat list ordered by last use (most recent session write first), with each row naming its directory.
 
 Choose how sessions are listed with `--view`:
 
-- `--view directory` (default): grouped alphabetically by working directory, as above.
-- `--view recent`: one flat list ordered by last use (most recent session write first), with each row naming its directory.
+- `--view recent` (default): one flat list ordered by last use (most recent session write first), with each row naming its directory.
+- `--view directory`: grouped alphabetically by working directory, preserving session priority within each group. Directories with matching names show full paths; sessions without a known directory appear last.
 
 ```bash
-uv run tas --view recent
-uv run tas --pick --view recent
+uv run tas --view directory
+uv run tas --pick --view directory
 ```
 
 In the picker, press `v` to switch between the two views without reloading.
