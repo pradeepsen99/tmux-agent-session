@@ -114,6 +114,65 @@ def test_claude_details_skip_commands_meta_and_tool_traffic(tmp_path: Path) -> N
     assert result == {"original_prompt": "Original prompt", "last_agent_message": "Final reply"}
 
 
+def test_agy_details_read_user_request_and_latest_planner_reply(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": (
+                "<USER_REQUEST>\nHow can this project be extended?\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+            ),
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "internal reasoning only",
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "content": "Tool output that should not appear",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "First full answer.",
+        },
+        {
+            "step_index": 4,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nMake the change.\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Implemented agy support.",
+        },
+        {
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "trailing tool call with no prose",
+        },
+    ]
+    path.write_text("\n".join(json.dumps(entry) for entry in entries), encoding="utf-8")
+
+    result = details.load_session_details(record(path, "agy"))
+    assert result == {
+        "original_prompt": "How can this project be extended?",
+        "last_agent_message": "Implemented agy support.",
+    }
+
+
 def test_missing_or_unsupported_storage_is_harmless(tmp_path: Path) -> None:
     assert details.load_session_details(record(tmp_path / "missing.jsonl")) == {}
     assert details.load_session_details(record(tmp_path / "missing.db", "opencode")) == {}

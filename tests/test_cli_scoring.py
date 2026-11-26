@@ -392,3 +392,47 @@ def test_pane_is_working_handles_renamed_session_border() -> None:
 
     assert cli.pane_is_working(lines)
     assert not cli.pane_requires_user_feedback(lines)
+
+
+def test_agy_pane_heuristics_handle_input_box_spinner_and_run_state() -> None:
+    idle_lines = [
+        "  4. Add tests.",
+        "  5. Verify live output.",
+        BOX,
+        "> ",
+        BOX,
+        "  Gemini 4 Neon (High)    ctx: 20%",
+    ]
+    assert not cli.pane_requires_user_feedback(idle_lines)
+    assert not cli.pane_is_working(idle_lines)
+
+    working_lines = [
+        "⣻  1/4 steps · Editing files...",
+        "  ⎿  ✓ Read kept docs",
+        "     ● Edit harness",
+        "     ○ Run tests",
+        BOX,
+        "> ",
+        BOX,
+        "  Gemini 4 Neon (High)    ctx: 13%",
+    ]
+    assert cli.pane_is_working(working_lines)
+    assert not cli.pane_requires_user_feedback(working_lines)
+
+    pane = cli.TmuxPane(
+        session_name="work",
+        window_index="1",
+        window_name="agy",
+        pane_index="0",
+        pane_id="%19",
+        pane_tty="ttys019",
+    )
+    rec = make_record(tool="agy", session_id="conv-1", minutes_ago=1)
+    rec.status = "active"
+    rec.metadata["run_state"] = "running"
+    rec.tmux_pane = pane
+
+    cli.classify_pane_activity([rec], lambda _rec, _limit: idle_lines)
+
+    assert rec.status == "active"
+    assert rec.requires_user_feedback is False

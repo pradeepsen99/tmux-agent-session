@@ -1,15 +1,17 @@
 # tmux-agent-session
 
-Inspect likely active Codex, OpenCode, cursor-agent, and Claude sessions and map them to tmux panes.
+Inspect likely active Codex, OpenCode, cursor-agent, Claude, and Antigravity (`agy`) sessions and map them to tmux panes.
 
 `tmux-agent-session` provides the full command name, and `tas` is the short alias.
 
 ## What It Does
 
-- Detects running `codex`, `opencode`, `cursor-agent`, and `claude` processes
+- Detects running `codex`, `opencode`, `cursor-agent`, `claude`, and `agy` processes
 - Inspects known session storage directories for each tool
 - For Claude (which carries no session id on its command line), bridges a running
   process to its session id via `claude agents --json`
+- For Antigravity (`agy`), bridges running processes to their active conversation
+  id via open `presence/*.lock` descriptors and reads metadata from `conversation_summaries.db`
 - Correlates sessions by session id, cwd, and recency
 - Classifies sessions as `waiting`, `active`, `recent`, or `stale`
 - Flags tmux-backed sessions that appear to require user feedback
@@ -149,6 +151,7 @@ uv run tas --tool codex
 uv run tas --tool opencode
 uv run tas --tool cursor-agent
 uv run tas --tool claude
+uv run tas --tool agy
 ```
 
 Show scoring reasons and include stale sessions:
@@ -165,6 +168,7 @@ uv run tas --codex-dir ~/.codex/sessions
 uv run tas --opencode-dir "~/Library/Application Support/opencode/storage"
 uv run tas --cursor-dir ~/.cursor/chats
 uv run tas --claude-dir ~/.claude/projects
+uv run tas --agy-dir ~/.gemini/antigravity-cli
 ```
 
 ## Notes

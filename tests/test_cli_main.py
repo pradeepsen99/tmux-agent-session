@@ -67,6 +67,7 @@ def test_build_records_filters_stale_and_honors_tool_selection(monkeypatch) -> N
         opencode_dir=[],
         cursor_dir=cli.DEFAULT_CURSOR_DIR,
         claude_dir=cli.DEFAULT_CLAUDE_DIR,
+        agy_dir=cli.DEFAULT_AGY_DIR,
         active_minutes=10,
         recent_hours=12,
         include_stale=False,
@@ -74,7 +75,7 @@ def test_build_records_filters_stale_and_honors_tool_selection(monkeypatch) -> N
 
     records = cli.build_records(args)
 
-    assert set(load_calls) == {"codex", "opencode", "cursor-agent", "claude"}
+    assert set(load_calls) == {"codex", "opencode", "cursor-agent", "claude", "agy"}
     assert [rec.session_id for rec in records] == ["active"]
 
 
@@ -234,7 +235,7 @@ def test_build_records_resolves_cwd_when_pane_has_no_path(monkeypatch, tmp_path)
     assert records[0].cwd == str(tmp_path.resolve())
 
 
-@pytest.mark.parametrize("tool", ["codex", "opencode"])
+@pytest.mark.parametrize("tool", ["codex", "opencode", "agy"])
 def test_build_records_keeps_one_session_per_tmux_pane(monkeypatch, tool) -> None:
     now = dt.datetime.now().timestamp()
     cwd = cli.normalize_cwd("/tmp/repo")

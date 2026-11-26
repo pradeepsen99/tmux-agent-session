@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..models import SessionCandidates, SessionRecord
-from . import claude, codex, cursor, opencode
+from . import agy, claude, codex, cursor, opencode
 
 
 def load_sessions(
@@ -19,4 +19,6 @@ def load_sessions(
         return cursor.load_sessions(base_paths, candidates)
     if tool == "claude":
         return claude.load_sessions(base_paths, candidates)
+    if tool == "agy":
+        return agy.load_sessions(base_paths, candidates)
     raise ValueError(f"unsupported tool: {tool}")

@@ -10,11 +10,31 @@ from .models import ProcessInfo
 
 
 CLAUDE_AGENTS_COMMAND = ["claude", "agents", "--json"]
+AGY_NON_INTERACTIVE_SUBCOMMANDS = frozenset(
+    {
+        "acp",
+        "agent",
+        "agents",
+        "changelog",
+        "help",
+        "install",
+        "mcp",
+        "mic-serve",
+        "models",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "update",
+    }
+)
+AGY_PRESENCE_LOCK_PATTERN = re.compile(r"/presence/([^/]+)\.lock$")
+AGY_CONVERSATION_DB_PATTERN = re.compile(r"/conversations/([^/]+)\.db(?:-shm|-wal)?$")
 
 
 SESSION_ID_PATTERNS = [
     re.compile(
-        r"(?:--session|--resume|session_id|session)\s*[= ]\s*([A-Za-z0-9._:-]{6,})"
+        r"(?:(?:--session|--resume|--conversation|session_id|session)|(?<!\S)-r)"
+        r"\s*[= ]\s*([A-Za-z0-9._:-]{6,})"
     ),
     re.compile(r"\b([a-f0-9]{16,64})\b"),
 ]
@@ -138,9 +158,19 @@ def detect_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
             ignored_pid=claude_agents.pid,
         )
         enrich_claude_sessions(processes, claude_agents)
+        enrich_agy_sessions(processes)
     finally:
         claude_agents.cancel()
     return processes
+
+
+def _is_agy_interactive(argv: list[str]) -> bool:
+    for arg in argv[1:]:
+        if arg in {"-p", "--print", "--prompt"}:
+            return False
+        if not arg.startswith("-"):
+            return arg.lower() not in AGY_NON_INTERACTIVE_SUBCOMMANDS
+    return True
 
 
 def _parse_ps_processes(
@@ -168,6 +198,7 @@ def _parse_ps_processes(
             and "opencode" not in lowered_command
             and "cursor-agent" not in lowered_command
             and "claude" not in lowered_command
+            and "agy" not in lowered_command
         ):
             continue
         try:
@@ -189,6 +220,8 @@ def _parse_ps_processes(
             tool = "cursor-agent"
         elif executable in {"claude", "claude.exe"}:
             tool = "claude"
+        elif executable in {"agy", "agy.exe"} and _is_agy_interactive(argv):
+            tool = "agy"
         if not tool:
             continue
         processes.append(
@@ -260,3 +293,105 @@ def enrich_claude_sessions(
             cwd = entry.get("cwd")
             if isinstance(cwd, str) and cwd.strip():
                 proc.cwd = cwd
+
+
+def _agy_session_id_from_paths(paths: list[str]) -> str | None:
+    """Extract the active conversation id from open file paths of an ``agy`` process.
+
+    Running ``agy`` processes hold an open lock at ``.../presence/<id>.lock`` for
+    their active conversation. Fall back to ``.../conversations/<id>.db`` only if
+    no presence lock is present.
+    """
+    db_fallback: str | None = None
+    for path in paths:
+        normalized = path.replace("\\", "/")
+        match = AGY_PRESENCE_LOCK_PATTERN.search(normalized)
+        if match:
+            return match.group(1)
+        if db_fallback is None:
+            db_match = AGY_CONVERSATION_DB_PATTERN.search(normalized)
+            if db_match:
+                db_fallback = db_match.group(1)
+    return db_fallback
+
+
+def _get_proc_agy_session_id(pid: int) -> str | None:
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if not fd_dir.is_dir():
+        return None
+    paths: list[str] = []
+    try:
+        for entry in fd_dir.iterdir():
+            try:
+                paths.append(str(entry.resolve()))
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return _agy_session_id_from_paths(paths)
+
+
+def _parse_lsof_agy_sessions(output: str) -> dict[int, str]:
+    paths_by_pid: dict[int, list[str]] = {}
+    current_pid: int | None = None
+    for line in output.splitlines():
+        if line.startswith("p"):
+            try:
+                current_pid = int(line[1:])
+            except ValueError:
+                current_pid = None
+        elif line.startswith("n") and current_pid is not None:
+            paths_by_pid.setdefault(current_pid, []).append(line[1:])
+
+    sessions: dict[int, str] = {}
+    for pid, paths in paths_by_pid.items():
+        session_id = _agy_session_id_from_paths(paths)
+        if session_id:
+            sessions[pid] = session_id
+    return sessions
+
+
+def get_agy_session_ids(pids: list[int]) -> dict[int, str]:
+    sessions: dict[int, str] = {}
+    unresolved: list[int] = []
+    for pid in dict.fromkeys(pids):
+        session_id = _get_proc_agy_session_id(pid)
+        if session_id is None:
+            unresolved.append(pid)
+        else:
+            sessions[pid] = session_id
+
+    if not unresolved:
+        return sessions
+
+    output = run_command(
+        [
+            "lsof",
+            "-a",
+            "-p",
+            ",".join(str(pid) for pid in unresolved),
+            "-Fn",
+        ]
+    )
+    sessions.update(_parse_lsof_agy_sessions(output))
+    return sessions
+
+
+def enrich_agy_sessions(processes: list[ProcessInfo]) -> None:
+    """Fill in active conversation ids for detected ``agy`` processes."""
+    agy_procs = [proc for proc in processes if proc.tool == "agy"]
+    if not agy_procs:
+        return
+
+    sessions = get_agy_session_ids([proc.pid for proc in agy_procs])
+    if not sessions:
+        return
+
+    for proc in agy_procs:
+        session_id = sessions.get(proc.pid)
+        if not session_id:
+            continue
+        if session_id in proc.session_ids:
+            proc.session_ids.remove(session_id)
+        # Prefer the live presence lock id over any initial --resume argv flag.
+        proc.session_ids.insert(0, session_id)

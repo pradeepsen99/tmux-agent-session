@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entry point for inspecting Codex, OpenCode, cursor-agent, and Claude tmux sessions."""
+"""CLI entry point for inspecting Codex, OpenCode, cursor-agent, Claude, and agy tmux sessions."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from .formatting import (
     truncate,
 )
 from .harnesses import load_sessions as _load_harness_sessions
+from .harnesses.agy import DEFAULT_AGY_DIR, extract_agy_db_sessions
 from .harnesses.claude import DEFAULT_CLAUDE_DIR, extract_claude_session
 from .harnesses.codex import DEFAULT_CODEX_DIR, extract_codex_session
 from .harnesses.cursor import DEFAULT_CURSOR_DIR, extract_cursor_session
@@ -217,14 +218,14 @@ def build_records(args: argparse.Namespace) -> list[SessionRecord]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     kwargs = {
-        "description": "List likely active Codex, OpenCode, cursor-agent, and Claude sessions"
+        "description": "List likely active Codex, OpenCode, cursor-agent, Claude, and agy sessions"
     }
     if Path(sys.argv[0]).name == "__main__.py" and __package__ == "tmux_agent_session":
         kwargs["prog"] = "python -m tmux_agent_session"
     p = argparse.ArgumentParser(**kwargs)
     p.add_argument(
         "--tool",
-        choices=["all", "codex", "opencode", "cursor-agent", "claude"],
+        choices=["all", "codex", "opencode", "cursor-agent", "claude", "agy"],
         default="all",
     )
     p.add_argument(
@@ -265,6 +266,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--opencode-dir", type=Path, action="append", default=[])
     p.add_argument("--cursor-dir", type=Path, default=DEFAULT_CURSOR_DIR)
     p.add_argument("--claude-dir", type=Path, default=DEFAULT_CLAUDE_DIR)
+    p.add_argument("--agy-dir", type=Path, default=DEFAULT_AGY_DIR)
     p.add_argument(
         "--include-stale", action="store_true", help="include stale sessions"
     )

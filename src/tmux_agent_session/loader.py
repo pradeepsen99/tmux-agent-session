@@ -56,6 +56,14 @@ def build_records(args: argparse.Namespace, backend: ModuleType) -> list[Session
                 backend.session_candidates_for_tool(candidates_by_tool, "claude"),
             )
         )
+    if args.tool in ("all", "agy"):
+        load_tasks.append(
+            (
+                "agy",
+                [getattr(args, "agy_dir", backend.DEFAULT_AGY_DIR)],
+                backend.session_candidates_for_tool(candidates_by_tool, "agy"),
+            )
+        )
 
     if len(load_tasks) == 1:
         tool, paths, candidates = load_tasks[0]
@@ -75,7 +83,7 @@ def build_records(args: argparse.Namespace, backend: ModuleType) -> list[Session
     records = backend.add_process_only_records(records, processes)
     backend.attach_tmux_panes(records, panes)
     records = [rec for rec in records if rec.tmux_pane is not None]
-    for tool in ("codex", "opencode", "cursor-agent", "claude"):
+    for tool in ("codex", "opencode", "cursor-agent", "claude", "agy"):
         records = backend.deduplicate_tmux_pane_records(records, tool)
     backend.classify_pane_activity(records, backend.capture_tmux_pane_preview)
     records = backend.sort_records(records)

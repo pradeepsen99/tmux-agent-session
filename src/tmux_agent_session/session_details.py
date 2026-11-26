@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -12,6 +13,7 @@ from .models import SessionRecord
 
 
 MAX_TEXT_CHARS = 12000
+AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 
 def _text(value: Any) -> str:
@@ -170,6 +172,52 @@ def _claude_details(rec: SessionRecord) -> dict[str, str]:
     return _conversation(rec.path, _claude_message)
 
 
+def _agy_message(entry: dict[str, Any]) -> tuple[str, str]:
+    entry_type = entry.get("type")
+    if entry_type == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+        raw = _text(entry.get("content"))
+        if not raw:
+            return "", ""
+        match = AGY_USER_REQUEST_RE.search(raw)
+        return "user", match.group(1).strip() if match else raw
+    if entry_type == "PLANNER_RESPONSE":
+        content = _text(entry.get("content"))
+        return ("assistant", content) if content else ("", "")
+    return "", ""
+
+
+def _agy_db_details(path: Path, session_id: str) -> dict[str, str]:
+    details: dict[str, str] = {}
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is not None:
+                title = _text(row["title"])
+                if title:
+                    details["title"] = title
+                preview = _text(row["preview"])
+                if preview:
+                    details["original_prompt"] = _excerpt(preview)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        pass
+    return details
+
+
+def _agy_details(rec: SessionRecord) -> dict[str, str]:
+    if rec.path is None:
+        return {}
+    if rec.path.suffix == ".db":
+        return _agy_db_details(rec.path, rec.session_id)
+    return _conversation(rec.path, _agy_message)
+
+
 def _opencode_text(conn: sqlite3.Connection, message_id: str) -> str:
     parts = conn.execute(
         "SELECT data FROM part WHERE message_id = ? ORDER BY time_created, id", (message_id,),
@@ -235,7 +283,12 @@ def _git(cwd: str, *args: str) -> str:
 
 def load_session_details(rec: SessionRecord) -> dict[str, str]:
     """Load only the selected session; missing storage or Git is harmless."""
-    loader = {"codex": _codex_details, "claude": _claude_details, "opencode": _opencode_details}.get(rec.tool)
+    loader = {
+        "codex": _codex_details,
+        "claude": _claude_details,
+        "opencode": _opencode_details,
+        "agy": _agy_details,
+    }.get(rec.tool)
     details = loader(rec) if loader else {}
     cwd = rec.cwd or (rec.matched_process.cwd if rec.matched_process else None)
     cwd = cwd or (rec.tmux_pane.pane_current_path if rec.tmux_pane else None)

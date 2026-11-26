@@ -36,6 +36,13 @@ def test_extract_session_ids_dedupes_and_finds_flags_and_hex_ids() -> None:
     ]
 
 
+def test_extract_session_ids_supports_agy_conversation_and_short_resume_flags() -> None:
+    conv_id = "8c54958e-479b-4c0a-b2d1-41d3821903fe"
+    assert cli.extract_session_ids(f"agy --conversation {conv_id}") == [conv_id]
+    assert cli.extract_session_ids(f"agy -r {conv_id}") == [conv_id]
+    assert cli.extract_session_ids(f"agy --resume={conv_id}") == [conv_id]
+
+
 def test_get_cwds_batches_lsof_lookup(monkeypatch) -> None:
     commands: list[list[str]] = []
 
@@ -173,6 +180,45 @@ def test_detect_processes_ignores_its_own_claude_agents_lookup(
     procs = processes.detect_processes()
 
     assert [proc.pid for proc in procs] == [300]
+
+
+def test_detect_processes_recognizes_agy_skips_subcommands_and_enriches_presence_lock(
+    monkeypatch,
+) -> None:
+    conv_id = "8c54958e-479b-4c0a-b2d1-41d3821903fe"
+    old_id = "11111111-1111-1111-1111-111111111111"
+    ps_output = "\n".join(
+        [
+            f" 500 1 ttys023 18:15 /Users/me/.local/bin/agy --resume {old_id}",
+            " 501 1 ttys024 00:10 agy acp",
+            " 502 1 ttys025 00:05 agy -p 'hello'",
+            " 503 1 ttys026 00:05 legacy-tool --help",
+        ]
+    )
+    lsof_output = "\n".join(
+        [
+            "p500",
+            f"n/Users/me/.gemini/antigravity-cli/conversations/{old_id}.db",
+            f"n/Users/me/.gemini/antigravity-cli/presence/{conv_id}.lock",
+        ]
+    )
+    commands: list[list[str]] = []
+
+    def fake_run_command(cmd: list[str]) -> str:
+        commands.append(cmd)
+        if cmd[0] == "ps":
+            return ps_output
+        return lsof_output
+
+    monkeypatch.setattr(processes, "_get_proc_agy_session_id", lambda _pid: None)
+    monkeypatch.setattr(processes, "run_command", fake_run_command)
+
+    procs = processes.detect_processes()
+
+    assert [proc.pid for proc in procs] == [500]
+    assert procs[0].tool == "agy"
+    assert procs[0].session_ids == [conv_id, old_id]
+    assert commands[-1] == ["lsof", "-a", "-p", "500", "-Fn"]
 
 
 def test_detect_processes_cancels_claude_agents_when_ps_fails(

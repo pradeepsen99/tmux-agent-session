@@ -8,6 +8,7 @@ from pathlib import Path
 import hashlib
 
 from tmux_agent_session import cli
+from tmux_agent_session.harnesses import agy
 from tmux_agent_session.harnesses import claude
 from tmux_agent_session.harnesses import codex
 from tmux_agent_session.harnesses import cursor
@@ -794,3 +795,160 @@ def test_claude_head_scan_decodes_only_lines_with_missing_fields(tmp_path: Path,
     }
     # The large tool result and the line after every field was found are skipped.
     assert len(decoded) == 3
+
+
+def _write_agy_db(base: Path, rows: list[dict]) -> Path:
+    base.mkdir(parents=True, exist_ok=True)
+    db_path = base / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT "",
+            source TEXT NOT NULL DEFAULT "",
+            agent_name TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            not_fully_idle NUMERIC NOT NULL DEFAULT 0
+        )
+        """
+    )
+    for row in rows:
+        conn.execute(
+            """
+            INSERT INTO conversation_summaries (
+                conversation_id, title, preview, last_modified_time,
+                workspace_uris, status, source, agent_name,
+                parent_conversation_id, not_fully_idle
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["conversation_id"],
+                row.get("title", ""),
+                row.get("preview", ""),
+                row.get("last_modified_time", "2026-11-26 06:54:30.000000+00:00"),
+                json.dumps(row.get("workspace_uris", [])),
+                row.get("status", "CASCADE_RUN_STATUS_IDLE"),
+                row.get("source", ""),
+                row.get("agent_name", ""),
+                row.get("parent_conversation_id", ""),
+                row.get("not_fully_idle", 0),
+            ),
+        )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def _write_agy_transcript(base: Path, conversation_id: str, entries: list[dict]) -> Path:
+    path = base / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(entry) for entry in entries) + "\n", encoding="utf-8")
+    return path
+
+
+def test_extract_agy_db_sessions_reads_metadata_filters_subagents_and_caches_model(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "my repo"
+    repo.mkdir()
+    base = tmp_path / "agy"
+    conv_id = "8c54958e-479b-4c0a-b2d1-41d3821903fe"
+    subagent_id = "a6318d56-ec37-4046-a45b-cffeaac850e2"
+    blank_id = "11111111-1111-1111-1111-111111111111"
+    uri = repo.resolve().as_uri()
+    _write_agy_db(
+        base,
+        [
+            {
+                "conversation_id": conv_id,
+                "title": "Adding Antigravity To Project",
+                "last_modified_time": "2026-11-26 06:54:30+00:00",
+                "workspace_uris": [uri],
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+                "not_fully_idle": 1,
+            },
+            {
+                "conversation_id": subagent_id,
+                "title": "Subagent task",
+                "workspace_uris": [uri],
+                "parent_conversation_id": conv_id,
+            },
+            {
+                "conversation_id": blank_id,
+                "title": "",
+                "last_modified_time": "2026-11-26 06:50:00+00:00",
+                "workspace_uris": [uri],
+                "status": "CASCADE_RUN_STATUS_IDLE",
+            },
+        ],
+    )
+    transcript = _write_agy_transcript(
+        base,
+        conv_id,
+        [
+            {"type": "PLANNER_RESPONSE", "model": "gemini-3-flash"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+        ],
+    )
+
+    records = cli.load_sessions("agy", [base])
+
+    assert [rec.session_id for rec in records] == [conv_id, blank_id]
+    first, second = records
+    assert first.tool == "agy"
+    assert first.path == transcript
+    assert first.cwd == str(repo.resolve())
+    assert first.metadata["title"] == "Adding Antigravity To Project"
+    assert first.metadata["model"] == "gemini-4-neon-high"
+    assert first.metadata["run_state"] == "running"
+    assert second.metadata["title"] == "Blank Session"
+    assert second.metadata["run_state"] == "idle"
+    assert second.path == base / "conversation_summaries.db"
+
+    # Re-loading uses the cached model without rescanning unchanged transcripts.
+    monkeypatch.setattr(
+        agy,
+        "_latest_transcript_model",
+        lambda _path: (_ for _ in ()).throw(AssertionError("model should be cached")),
+    )
+    cached_records = cli.load_sessions("agy", [base])
+    assert cached_records[0].metadata["model"] == "gemini-4-neon-high"
+
+
+def test_agy_load_sessions_filters_candidates_and_limits_cwd_history(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    base = tmp_path / "agy"
+    rows = [
+        {
+            "conversation_id": f"conv-{index}",
+            "title": f"Task {index}",
+            "last_modified_time": f"2026-11-26 06:5{index}:00+00:00",
+            "workspace_uris": [repo.resolve().as_uri()],
+        }
+        for index in range(5)
+    ]
+    rows.append(
+        {
+            "conversation_id": "conv-other",
+            "title": "Pinned by id",
+            "last_modified_time": "2026-11-25 01:00:00+00:00",
+            "workspace_uris": [other.resolve().as_uri()],
+        }
+    )
+    _write_agy_db(base, rows)
+
+    candidates = cli.SessionCandidates(
+        session_ids=frozenset({"conv-other"}),
+        cwds=frozenset({str(repo.resolve())}),
+    )
+    records = agy.load_sessions([base], candidates)
+
+    assert [rec.session_id for rec in records] == ["conv-other", "conv-4", "conv-3", "conv-2"]

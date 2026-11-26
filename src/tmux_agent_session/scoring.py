@@ -27,11 +27,14 @@ ACTIVITY_TAIL_LINES = 15
 # Renamed sessions (/rename) embed the name in the top border:
 # "──────── openapi-typed-frontend-client ─".
 INPUT_BOX_BORDER = re.compile(r"^─{10,}(?:\s.*\s─+)?$")
-# First line inside the input box: "❯ " prompt, or "! " in bash mode.
-PROMPT_INPUT_LINE = re.compile(r"^[❯!](?:\s|$)")
+# First line inside the input box: "❯ " (Claude), "> " (agy), "› " (Codex), or "! " in bash mode.
+PROMPT_INPUT_LINE = re.compile(r"^[❯>!›](?:\s|$)")
 # Claude Code spinner, e.g. "✽ Hatching… (16s · ↓ 1.2k tokens)". Once a turn
 # ends it becomes "✻ Crunched for 1m 28s", which has no ellipsis.
 SPINNER_LINE = re.compile(r"^[^\s\w]\s+\w[\w\s'-]*…\s*\((?:\d+h\s*)?(?:\d+m\s*)?\d+s\b")
+# Antigravity CLI (agy) renders a Braille spinner above its step checklist and input box.
+BRAILLE_SPINNER_LINE = re.compile(r"^[\u2801-\u28ff]\s+\S")
+AGY_SPINNER_LOOKBACK_LINES = 15
 BACKGROUND_WAIT = re.compile(r"\bWaiting for \d+ background agents? to finish\b")
 BACKGROUND_AGENT_ROW = re.compile(r"\d+s\s*·\s*↓\s*[\d.]+[kKmM]?\s+tokens\b")
 
@@ -151,6 +154,10 @@ def pane_is_working(lines: list[str]) -> bool:
     above = cleaned[max(0, top - 3):top]
     if any(SPINNER_LINE.match(line) or BACKGROUND_WAIT.search(line) for line in above):
         return True
+    # Antigravity CLI draws a Braille spinner above a multi-line step checklist.
+    agy_above = cleaned[max(0, top - AGY_SPINNER_LOOKBACK_LINES):top]
+    if any(BRAILLE_SPINNER_LINE.match(line) for line in agy_above):
+        return True
     return any(BACKGROUND_AGENT_ROW.search(line) for line in cleaned[bottom + 1:])
 
 
@@ -184,7 +191,10 @@ def classify_pane_activity(
             continue
         preview = previews_by_pane_id.get(rec.tmux_pane.pane_id, [])
         if not pane_requires_user_feedback(preview):
-            if rec.status == "active" and not pane_is_working(preview):
+            is_working = pane_is_working(preview) or (
+                rec.tool == "agy" and rec.metadata.get("run_state") == "running"
+            )
+            if rec.status == "active" and not is_working:
                 rec.status = "idle"
                 reason = "tmux pane shows no work in progress"
                 if reason not in rec.reasons:
