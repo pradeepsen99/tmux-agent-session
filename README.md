@@ -114,6 +114,18 @@ uv run tmux-agent-session
 
 The printed list and interactive picker group sessions alphabetically by working directory, preserving session priority within each group. Directories with matching names show full paths; sessions without a known directory appear last.
 
+Choose how sessions are listed with `--view`:
+
+- `--view directory` (default): grouped alphabetically by working directory, as above.
+- `--view recent`: one flat list ordered by last use (most recent session write first), with each row naming its directory.
+
+```bash
+uv run tas --view recent
+uv run tas --pick --view recent
+```
+
+In the picker, press `v` to switch between the two views without reloading.
+
 Emit machine-readable JSON:
 
 ```bash
@@ -128,7 +140,7 @@ uv run tas --pick
 
 The picker’s scrollable right panel shows the session title, project, Git branch, last user prompt, and latest user or assistant text message. Details load in the background when a session is selected and are cached until the picker closes. Codex titles come from its session index; OpenCode conversation text comes from its SQLite message parts. Missing fields are marked unavailable, long messages are truncated, and a recorded branch is labeled when the current Git branch cannot be read. Legacy OpenCode JSON storage still shows available session metadata.
 
-The picker uses a Codex-style agents layout with directory headings, status dots, task titles, a selection chevron, and a details panel. Directory headings are skipped during navigation. It supports with arrow keys, `j`/`k`, `Enter` to focus a tmux-backed row, and `q` or `Esc` to quit.
+The picker uses a Codex-style agents layout with directory headings, status dots, task titles, a selection chevron, and a details panel. Directory headings are skipped during navigation. It supports arrow keys, `j`/`k`, `Enter` to focus a tmux-backed row, `v` to switch views, and `q` or `Esc` to quit.
 
 Inspect a single tool:
 

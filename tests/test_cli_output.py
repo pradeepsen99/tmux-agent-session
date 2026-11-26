@@ -176,6 +176,32 @@ def test_print_table_groups_directories_and_renders_labels_literally() -> None:
     assert output.index("row-1") < output.index("row-0") < output.index("row-2")
 
 
+
+def test_recent_view_lists_by_last_used_without_directory_headings() -> None:
+    from rich.console import Console
+    from tmux_agent_session.formatting import group_records_for_view
+
+    records = [make_record() for _ in range(4)]
+    for index, (rec, cwd, last_write) in enumerate(
+        zip(records, ["/tmp/zeta", "/tmp/alpha", "/tmp/zeta", "/tmp/beta"], [100, 300, None, 200])
+    ):
+        rec.cwd = cwd
+        rec.last_write = last_write
+        rec.metadata["summary"] = f"row-{index}"
+
+    groups = group_records_for_view(records, "recent")
+    assert [(label, [records.index(rec) for rec in group]) for label, group in groups] == [(None, [1, 3, 0, 2])]
+    assert group_records_for_view([], "recent") == []
+    assert [label for label, _ in group_records_for_view(records, "directory")] == ["alpha", "beta", "zeta"]
+
+    console = Console(width=160)
+    with console.capture() as capture:
+        cli.print_table(records, console=console, view="recent")
+    output = capture.get()
+    assert "View: Last used" in output
+    assert "DIRECTORY" in output
+    assert output.index("row-1") < output.index("row-3") < output.index("row-0") < output.index("row-2")
+
 def render_details(rec: cli.SessionRecord, now: float | None = None) -> str:
     from rich.console import Console
     console = Console(width=100)

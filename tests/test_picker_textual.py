@@ -216,6 +216,45 @@ def test_picker_groups_directories_and_focuses_the_displayed_record() -> None:
     asyncio.run(scenario())
 
 
+
+def test_picker_cycles_between_directory_and_last_used_views() -> None:
+    async def scenario() -> None:
+        records = [make_record("z-old"), make_record("a-mid"), make_record("z-new")]
+        for rec, cwd, last_write in zip(records, ["/tmp/zeta", "/tmp/alpha", "/tmp/zeta"], [100.0, 200.0, 300.0]):
+            rec.cwd = cwd
+            rec.last_write = last_write
+        app = cli.SessionPickerApp(records, details_callback=lambda _rec: {}, view="recent")
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#sessions")
+            assert "View: Last used" in str(app.query_one("#heading").content)
+            assert [rec.session_id for rec in app.records] == ["z-new", "a-mid", "z-old"]
+            assert not any(option.disabled for option in table.options)
+            assert app.selected_record().session_id == "z-new"
+            await pilot.press("j")
+            assert app.selected_record().session_id == "a-mid"
+
+            await pilot.press("v")
+            assert app.view == "directory"
+            assert "View: By directory" in str(app.query_one("#heading").content)
+            # Directory view keeps the loader's order within each group, not last-used order.
+            assert [rec.session_id for rec in app.records] == ["a-mid", "z-old", "z-new"]
+            assert table.get_option("directory-0").disabled
+            assert app.selected_record().session_id == "a-mid"
+
+            await pilot.press("v")
+            assert app.view == "recent"
+            assert [rec.session_id for rec in app.records] == ["z-new", "a-mid", "z-old"]
+
+    asyncio.run(scenario())
+
+
+def test_picker_rejects_unknown_view() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        cli.SessionPickerApp([], view="bogus")
+
 def test_picker_empty_and_small_layout() -> None:
     async def scenario() -> None:
         app = cli.SessionPickerApp([], details_callback=lambda _rec: {})

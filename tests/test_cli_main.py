@@ -416,6 +416,25 @@ def test_main_dispatches_to_picker(monkeypatch) -> None:
     assert cli.main() == 7
 
 
+
+def test_main_passes_view_to_picker_and_table(monkeypatch, capsys) -> None:
+    views: list[str] = []
+    monkeypatch.setattr(cli, "build_records", lambda _args: [])
+    monkeypatch.setattr(cli, "run_picker", lambda records, **kwargs: views.append(kwargs["view"]) or 0)
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick", "--view", "recent"])
+    assert cli.main() == 0
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick"])
+    assert cli.main() == 0
+    assert views == ["recent", "directory"]
+
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--view", "recent"])
+    assert cli.main() == 0
+    assert "View: Last used" in capsys.readouterr().out
+
+    monkeypatch.setattr(cli.sys, "argv", ["tas", "--view", "bogus"])
+    with pytest.raises(SystemExit):
+        cli.main()
+
 def test_main_rejects_pick_with_json(monkeypatch) -> None:
     monkeypatch.setattr(cli.sys, "argv", ["tas", "--pick", "--json"])
 

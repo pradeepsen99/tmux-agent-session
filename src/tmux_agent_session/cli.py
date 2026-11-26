@@ -12,7 +12,9 @@ from pathlib import Path
 from . import __version__
 from .commands import run_command
 from .formatting import (
+    DEFAULT_SESSION_VIEW,
     PICKER_METADATA_PRIMARY,
+    SESSION_VIEWS,
     PICKER_METADATA_SECONDARY,
     display_cwd,
     display_model,
@@ -250,6 +252,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="open the Textual picker and focus the selected tmux pane",
     )
     p.add_argument(
+        "--view",
+        choices=SESSION_VIEWS,
+        default=DEFAULT_SESSION_VIEW,
+        help="how to list sessions: grouped by directory, or a flat list by most recently used "
+        "(toggle with v in the picker)",
+    )
+    p.add_argument(
         "--show-reasons", action="store_true", help="show why each row was classified"
     )
     p.add_argument("--codex-dir", type=Path, default=DEFAULT_CODEX_DIR)
@@ -272,7 +281,9 @@ def main() -> int:
 
     if args.pick:
         usage = ClaudeUsageTracker([args.claude_dir])
-        return run_picker([], records_callback=lambda: build_records(args), usage_callback=usage.report)
+        return run_picker(
+            [], records_callback=lambda: build_records(args), usage_callback=usage.report, view=args.view
+        )
 
     records = build_records(args)
     if args.status:
@@ -280,7 +291,7 @@ def main() -> int:
     elif args.json:
         print_json(records)
     else:
-        print_table(records)
+        print_table(records, view=args.view)
         if args.show_reasons:
             print()
             for rec in records:

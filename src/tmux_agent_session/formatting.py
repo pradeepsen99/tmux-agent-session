@@ -155,13 +155,41 @@ def display_cwd(rec: SessionRecord) -> str | None:
     return Path(cwd).name or cwd
 
 
+SESSION_VIEWS = ("directory", "recent")
+DEFAULT_SESSION_VIEW = "directory"
+SESSION_VIEW_LABELS = {"directory": "By directory", "recent": "Last used"}
+
+
+def record_cwd(rec: SessionRecord) -> str | None:
+    return rec.cwd or (rec.matched_process.cwd if rec.matched_process else None)
+
+
+def directory_name(rec: SessionRecord) -> str | None:
+    cwd = record_cwd(rec)
+    return (Path(cwd).name or cwd) if cwd else None
+
+
+def sort_records_by_last_used(records: list[SessionRecord]) -> list[SessionRecord]:
+    """Most recently written first; sessions with no known write time sink to the end."""
+    return sorted(records, key=lambda rec: (rec.last_write is None, -(rec.last_write or 0)))
+
+
+def group_records_for_view(
+    records: list[SessionRecord], view: str
+) -> list[tuple[str | None, list[SessionRecord]]]:
+    """Arrange records for a session view; a None label means an ungrouped list."""
+    if view == "recent":
+        return [(None, sort_records_by_last_used(records))] if records else []
+    return list(group_records_by_directory(records))
+
+
 def group_records_by_directory(
     records: list[SessionRecord],
 ) -> list[tuple[str, list[SessionRecord]]]:
     """Group by full cwd, keeping the existing session order within each group."""
     groups: dict[str, list[SessionRecord]] = {}
     for rec in records:
-        cwd = rec.cwd or (rec.matched_process.cwd if rec.matched_process else None)
+        cwd = record_cwd(rec)
         key = str(Path(cwd)) if cwd else ""
         groups.setdefault(key, []).append(rec)
 
@@ -251,35 +279,47 @@ def record_details(rec: SessionRecord) -> str:
     return " | ".join(details) if details else "—"
 
 
-def print_table(records: list[SessionRecord], console: Any | None = None) -> None:
+def view_heading(view: str) -> str:
+    return f"Agent sessions  ·  View: {SESSION_VIEW_LABELS.get(view, view)}"
+
+
+def print_table(
+    records: list[SessionRecord], console: Any | None = None, view: str = DEFAULT_SESSION_VIEW
+) -> None:
     from rich.console import Console
     from rich.table import Table
     from rich.text import Text
 
     output = console or Console()
-    output.print(Text("Agent sessions  ·  Group: Directory", style="bold"))
+    output.print(Text(view_heading(view), style="bold"))
     if not records:
         output.print(Text("No sessions available.", style="dim"))
-    for directory, group in group_records_by_directory(records):
+    for directory, group in group_records_for_view(records, view):
         output.print()
-        heading = Text(directory, style="bold")
-        heading.append(f"  {len(group)}", style="dim")
-        output.print(heading)
+        if directory is not None:
+            heading = Text(directory, style="bold")
+            heading.append(f"  {len(group)}", style="dim")
+            output.print(heading)
         table = Table(box=None, expand=True, padding=(0, 1), header_style="dim")
         table.add_column("", width=1)
+        if directory is None:
+            table.add_column("DIRECTORY", no_wrap=True, overflow="ellipsis", max_width=24)
         table.add_column("TOOL", no_wrap=True)
         table.add_column("STATUS", no_wrap=True)
         table.add_column("TARGET", no_wrap=True)
         table.add_column("DETAILS", ratio=1, overflow="fold")
         for rec in group:
             marker = "●" if rec.status in LIVE_STATUSES else "○"
-            table.add_row(
-                Text(marker, style=status_text(rec.status).style),
-                rec.tool,
+            cells = [Text(marker, style=status_text(rec.status).style)]
+            if directory is None:
+                cells.append(Text(directory_name(rec) or "—"))
+            cells.extend([
+                Text(rec.tool),
                 status_text(rec.status),
-                tmux_target(rec),
+                Text(tmux_target(rec)),
                 Text(record_details(rec)),
-            )
+            ])
+            table.add_row(*cells)
         output.print(table)
 
 

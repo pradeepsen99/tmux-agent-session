@@ -26,10 +26,14 @@ from .formatting import (
     format_age,
     format_duration,
     format_ts,
-    group_records_by_directory,
+    DEFAULT_SESSION_VIEW,
+    directory_name,
+    group_records_for_view,
+    SESSION_VIEWS,
     picker_metadata_items,
     short_model,
     status_text,
+    view_heading,
 )
 from .models import SessionRecord
 from .session_cache import fingerprint
@@ -171,7 +175,9 @@ def build_picker_details(
     return lines
 
 
-def session_option(rec: SessionRecord, selected: bool = False, now: float | None = None) -> Table:
+def session_option(
+    rec: SessionRecord, selected: bool = False, now: float | None = None, show_directory: bool = False
+) -> Table:
     title = first_metadata_value(rec, ("title", "summary", "original_prompt"))
     title = " ".join((title or f"{rec.tool} session").split())
     row = Table.grid(expand=True, padding=(0, 1))
@@ -182,7 +188,8 @@ def session_option(rec: SessionRecord, selected: bool = False, now: float | None
     name.append(f"{marker} ", style=status_text(rec.status).style)
     name.append(title, style=f"bold {ACCENT}" if selected else "")
     row.add_row(name, status_text(rec.status))
-    metadata = " · ".join(filter(None, (rec.tool, tmux_target(rec), short_model(display_model(rec)))))
+    directory = directory_name(rec) if show_directory else None
+    metadata = " · ".join(filter(None, (directory, rec.tool, tmux_target(rec), short_model(display_model(rec)))))
     row.add_row(
         Text(f"    {metadata}", style=MUTED, no_wrap=True, overflow="ellipsis"),
         Text(format_age(rec.last_write, now) or "", style=MUTED),
@@ -347,6 +354,7 @@ class SessionPickerApp(App[int]):
         Binding("k", "cursor_up", "Up"),
         Binding("1", "show_tab('sessions-tab')", "Sessions", show=False),
         Binding("2", "show_tab('usage-tab')", "Usage", show=False),
+        Binding("v", "cycle_view", "View"),
     ]
 
     def __init__(
@@ -357,10 +365,16 @@ class SessionPickerApp(App[int]):
         records_callback: Callable[[], list[SessionRecord]] | None = None,
         details_callback: Callable[[SessionRecord], dict[str, str]] = load_session_details,
         usage_callback: Callable[[], UsageReport] | None = None,
+        view: str = DEFAULT_SESSION_VIEW,
     ) -> None:
         super().__init__(ansi_color=True)
-        self.directory_groups = group_records_by_directory(records)
-        self.records = [rec for _, group in self.directory_groups for rec in group]
+        if view not in SESSION_VIEWS:
+            raise ValueError(f"unknown session view {view!r}; expected one of {', '.join(SESSION_VIEWS)}")
+        self.view = view
+        # Keep the loader's priority order so switching views never compounds re-sorts.
+        self.source_records = list(records)
+        self.view_groups = group_records_for_view(self.source_records, view)
+        self.records = [rec for _, group in self.view_groups for rec in group]
         self.focus_callback = focus_callback
         self.details_callback = details_callback
         self.records_callback = records_callback
@@ -377,7 +391,7 @@ class SessionPickerApp(App[int]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
-            yield Static("Agent sessions  ·  Group: Directory", id="heading")
+            yield Static(view_heading(self.view), id="heading")
             yield Static(usage_text(None) if self.usage_callback else "", id="usage")
         with TabbedContent(id="tabs"):
             with TabPane("Sessions", id="sessions-tab"):
@@ -404,7 +418,7 @@ class SessionPickerApp(App[int]):
         yield Static(Text.assemble(
             ("↑/↓", ACCENT), " move   ", ("j/k", ACCENT), " move   ",
             ("enter", ACCENT), " focus   ", ("1/2", ACCENT), " tabs   ",
-            ("r", ACCENT), " refresh   ", ("q / esc", ACCENT), " quit",
+            ("v", ACCENT), " view   ", ("r", ACCENT), " refresh   ", ("q / esc", ACCENT), " quit",
         ), id="keys")
 
     def on_mount(self) -> None:
@@ -412,7 +426,7 @@ class SessionPickerApp(App[int]):
         # Tabs switch by click or 1/2; keeping focus off the tab strip leaves arrows driving the content.
         self.query_one(Tabs).can_focus = False
         self.apply_responsive_layout(self.size.width)
-        self.replace_records(self.records)
+        self.replace_records(self.source_records)
         self.set_interval(AGE_REFRESH_SECONDS, self.refresh_ages)
         if self.records_callback is not None:
             self.action_refresh_records()
@@ -479,7 +493,7 @@ class SessionPickerApp(App[int]):
         sessions = self.query_one("#sessions", OptionList)
         for index, rec in enumerate(self.records):
             option_id = str(index)
-            sessions.replace_option_prompt(option_id, session_option(rec, option_id == self.selected_option_id))
+            sessions.replace_option_prompt(option_id, self.session_option(rec, option_id == self.selected_option_id))
         rec = self.selected_record()
         if rec is not None:
             self.query_one("#details", Static).update(picker_details_renderable(rec))
@@ -490,17 +504,20 @@ class SessionPickerApp(App[int]):
         sessions = self.query_one("#sessions", OptionList)
         self.selected_option_id = None
         sessions.clear_options()
-        self.directory_groups = group_records_by_directory(records)
-        self.records = [rec for _, group in self.directory_groups for rec in group]
+        self.source_records = list(records)
+        self.view_groups = group_records_for_view(self.source_records, self.view)
+        self.records = [rec for _, group in self.view_groups for rec in group]
         self.query_one("#summary", Static).update(summary_text(self.records))
+        self.query_one("#heading", Static).update(view_heading(self.view))
         index = 0
-        for group_index, (directory, group) in enumerate(self.directory_groups):
-            # Color comes from CSS: Textual reads a plain Text prompt's "cyan" as RGB #00ffff.
-            heading = Text(("\n" if group_index else "") + directory, style="bold")
-            heading.append(f"  {len(group)}", style=MUTED)
-            sessions.add_option(Option(heading, id=f"directory-{group_index}", disabled=True))
+        for group_index, (directory, group) in enumerate(self.view_groups):
+            if directory is not None:
+                # Color comes from CSS: Textual reads a plain Text prompt's "cyan" as RGB #00ffff.
+                heading = Text(("\n" if group_index else "") + directory, style="bold")
+                heading.append(f"  {len(group)}", style=MUTED)
+                sessions.add_option(Option(heading, id=f"directory-{group_index}", disabled=True))
             for rec in group:
-                sessions.add_option(Option(session_option(rec), id=str(index)))
+                sessions.add_option(Option(self.session_option(rec), id=str(index)))
                 index += 1
 
         initial_index = next((i for i, rec in enumerate(self.records) if session_identity(rec) == identity), first_focusable_index(self.records))
@@ -512,6 +529,16 @@ class SessionPickerApp(App[int]):
         if self.sessions_tab_active():
             sessions.focus()
         self.update_selected_record()
+
+    def session_option(self, rec: SessionRecord, selected: bool = False) -> Table:
+        # Without directory headings, each row names its directory instead.
+        return session_option(rec, selected, show_directory=self.view != "directory")
+
+    def action_cycle_view(self) -> None:
+        if not self.sessions_tab_active():
+            return
+        self.view = SESSION_VIEWS[(SESSION_VIEWS.index(self.view) + 1) % len(SESSION_VIEWS)]
+        self.replace_records(self.source_records)
 
     def action_refresh_records(self) -> None:
         if self.records_callback is None:
@@ -606,12 +633,12 @@ class SessionPickerApp(App[int]):
         sessions = self.query_one("#sessions", OptionList)
         if self.selected_option_id is not None:
             index = int(self.selected_option_id)
-            sessions.replace_option_prompt(self.selected_option_id, session_option(self.records[index]))
+            sessions.replace_option_prompt(self.selected_option_id, self.session_option(self.records[index]))
         option = sessions.highlighted_option
         self.selected_option_id = option.id if option is not None and not option.disabled else None
         if self.selected_option_id is not None:
             index = int(self.selected_option_id)
-            sessions.replace_option_prompt(self.selected_option_id, session_option(self.records[index], True))
+            sessions.replace_option_prompt(self.selected_option_id, self.session_option(self.records[index], True))
         rec = self.selected_record()
         self.update_details(rec)
         if self.loading:
@@ -666,7 +693,7 @@ class SessionPickerApp(App[int]):
         if index is None:
             return
         self.query_one("#sessions", OptionList).replace_option_prompt(
-            str(index), session_option(rec, self.selected_record() is rec)
+            str(index), self.session_option(rec, self.selected_record() is rec)
         )
         if self.selected_record() is rec:
             self.query_one("#details", Static).update(picker_details_renderable(rec))
@@ -680,6 +707,9 @@ def run_picker(
     *,
     records_callback: Callable[[], list[SessionRecord]] | None = None,
     usage_callback: Callable[[], UsageReport] | None = None,
+    view: str = DEFAULT_SESSION_VIEW,
 ) -> int:
-    result = SessionPickerApp(records, records_callback=records_callback, usage_callback=usage_callback).run()
+    result = SessionPickerApp(
+        records, records_callback=records_callback, usage_callback=usage_callback, view=view
+    ).run()
     return result if result is not None else 1
