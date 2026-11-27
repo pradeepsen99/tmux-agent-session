@@ -58,7 +58,7 @@ def test_get_cwds_batches_lsof_lookup(monkeypatch) -> None:
         123: "/tmp/one",
         456: "/tmp/two",
     }
-    assert commands == [["lsof", "-a", "-p", "123,456", "-d", "cwd", "-Fn"]]
+    assert commands == [["lsof", "-n", "-P", "-a", "-p", "123,456", "-d", "cwd", "-Fn"]]
 
 
 def test_detect_processes_defers_cwd_lookup_by_default(monkeypatch) -> None:
@@ -218,7 +218,7 @@ def test_detect_processes_recognizes_agy_skips_subcommands_and_enriches_presence
     assert [proc.pid for proc in procs] == [500]
     assert procs[0].tool == "agy"
     assert procs[0].session_ids == [conv_id, old_id]
-    assert commands[-1] == ["lsof", "-a", "-p", "500", "-Fn"]
+    assert commands[-1] == ["lsof", "-n", "-P", "-a", "-p", "500", "-Fn"]
 
 
 def test_detect_processes_cancels_claude_agents_when_ps_fails(
@@ -415,6 +415,90 @@ def test_capture_tmux_pane_preview_returns_empty_on_failure_or_missing_pane(
     )
 
     assert cli.capture_tmux_pane_preview(rec) == []
+
+
+def test_focus_tmux_pane_chains_commands_in_single_invocation(monkeypatch) -> None:
+    from tmux_agent_session import tmux
+
+    pane = cli.TmuxPane(
+        session_name="work",
+        window_index="2",
+        window_name="editor",
+        pane_index="1",
+        pane_id="%9",
+        pane_tty="ttys001",
+    )
+    rec = cli.SessionRecord(
+        tool="codex",
+        session_id="session-1",
+        path=None,
+        last_write=None,
+        tmux_pane=pane,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, capture_output, text):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+
+    assert tmux.focus_tmux_pane(rec) is True
+    assert calls == [
+        [
+            "tmux",
+            "switch-client",
+            "-t",
+            "work",
+            ";",
+            "select-window",
+            "-t",
+            "work:2",
+            ";",
+            "select-pane",
+            "-t",
+            "%9",
+        ]
+    ]
+
+
+def test_capture_tmux_pane_previews_batches_multiple_panes(monkeypatch) -> None:
+    from tmux_agent_session import tmux
+
+    rec1 = cli.SessionRecord(
+        tool="codex",
+        session_id="s1",
+        path=None,
+        last_write=None,
+        tmux_pane=cli.TmuxPane("work", "1", "a", "0", "%1", "ttys001"),
+    )
+    rec2 = cli.SessionRecord(
+        tool="claude",
+        session_id="s2",
+        path=None,
+        last_write=None,
+        tmux_pane=cli.TmuxPane("work", "1", "a", "1", "%2", "ttys002"),
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, capture_output, text):
+        calls.append(cmd)
+        marker = cmd[3].split(":")[0]
+        stdout = f"{marker}:%1\nl1\nl2\nl3\n{marker}:%2\nhello  \n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+
+    monkeypatch.setattr(tmux.subprocess, "run", fake_run)
+
+    previews = tmux.capture_tmux_pane_previews({"%1": rec1, "%2": rec2}, limit=2)
+    assert len(calls) == 1
+    assert previews == {"%1": ["l2", "l3"], "%2": ["hello"]}
+
+    monkeypatch.setattr(
+        tmux.subprocess,
+        "run",
+        lambda cmd, capture_output, text: subprocess.CompletedProcess(cmd, 1, stdout=""),
+    )
+    assert tmux.capture_tmux_pane_previews({"%1": rec1, "%2": rec2}, limit=2) is None
 
 
 def test_move_selection_handles_empty_unknown_and_bounds() -> None:

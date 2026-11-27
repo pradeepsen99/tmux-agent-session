@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..models import SessionCandidates, SessionRecord
+from ..session_cache import SessionCache, fingerprint
 from ..session_files import (
     normalize_cwd,
     safe_mtime,
@@ -167,18 +168,33 @@ def load_sessions(
     records: list[SessionRecord] = []
     seen: set[tuple[str, str]] = set()
 
-    for base in base_paths:
-        if not base.exists():
-            continue
-        for store_db, cwd in _iter_session_dbs(base, candidates):
-            rec = extract_cursor_session(store_db, cwd, candidates)
-            if rec is None:
+    cache = SessionCache("cursor-agent")
+    try:
+        for base in base_paths:
+            if not base.exists():
                 continue
-            key = (rec.tool, rec.session_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            records.append(rec)
-        if _records_satisfy_candidates(records, candidates):
-            break
+            for store_db, cwd in _iter_session_dbs(base, candidates):
+                stamp = fingerprint(store_db)
+                hit, rec = cache.read(store_db, stamp)
+                if hit:
+                    if rec is not None and cwd and rec.cwd is None:
+                        rec.cwd = normalize_cwd(cwd)
+                else:
+                    # Cache without the cwd hint so later lookups with or without
+                    # a hint stay accurate.
+                    rec = extract_cursor_session(store_db, None, None)
+                    cache.write(store_db, stamp, rec)
+                    if rec is not None and cwd:
+                        rec.cwd = normalize_cwd(cwd)
+                if rec is None or not session_matches_candidates(rec, candidates):
+                    continue
+                key = (rec.tool, rec.session_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(rec)
+            if _records_satisfy_candidates(records, candidates):
+                break
+    finally:
+        cache.close()
     return records

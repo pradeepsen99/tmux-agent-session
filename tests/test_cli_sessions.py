@@ -587,6 +587,29 @@ def test_cursor_load_sessions_matches_by_session_id_scan(tmp_path: Path) -> None
     assert [rec.session_id for rec in records] == [agent_id]
 
 
+def test_cursor_load_sessions_reuses_metadata_cache(tmp_path: Path, monkeypatch) -> None:
+    base = tmp_path / "chats"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cwd = str(repo.resolve())
+    agent_id = "55555555-5555-5555-5555-555555555555"
+    workspace = base / hashlib.md5(cwd.encode("utf-8")).hexdigest()
+    _write_cursor_store(workspace / agent_id, {"agentId": agent_id, "name": "Cached chat"})
+
+    candidates = cli.SessionCandidates(cwds=frozenset({cwd}))
+    first = cursor.load_sessions([base], candidates)
+    assert [rec.session_id for rec in first] == [agent_id]
+    assert first[0].cwd == cwd
+
+    monkeypatch.setattr(
+        cursor,
+        "extract_cursor_session",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should use cache")),
+    )
+    second = cursor.load_sessions([base], candidates)
+    assert second == first
+
+
 def test_extract_claude_session_reads_metadata(tmp_path: Path) -> None:
     cwd = str((tmp_path / "repo").resolve())
     session_id = "558557db-f4d3-46fe-901d-470c3ef7ad77"

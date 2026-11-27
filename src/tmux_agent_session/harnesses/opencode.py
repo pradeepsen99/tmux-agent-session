@@ -132,6 +132,7 @@ def load_opencode_message_models(
         return {}
 
     message_models: dict[str, dict[str, Any]] = {}
+    target_count = len(session_ids) if session_ids is not None else None
     for row in rows:
         session_id = row["session_id"]
         if not isinstance(session_id, str) or session_id in message_models:
@@ -139,6 +140,8 @@ def load_opencode_message_models(
         metadata = opencode_message_model_metadata(row["data"])
         if metadata.get("model"):
             message_models[session_id] = metadata
+            if target_count is not None and len(message_models) >= target_count:
+                break
     return message_models
 
 
@@ -264,14 +267,28 @@ def extract_opencode_db_sessions(
         if "id" not in selected:
             return []
 
-        rows = conn.execute(f"SELECT {', '.join(selected)} FROM session").fetchall()
+        where = ""
+        params: tuple[str, ...] = ()
+        if (
+            candidates is not None
+            and candidates.session_ids
+            and not candidates.cwds
+        ):
+            placeholders = ", ".join("?" for _ in candidates.session_ids)
+            where = f" WHERE id IN ({placeholders})"
+            params = tuple(candidates.session_ids)
+
+        selected_set = set(selected)
+        rows = conn.execute(
+            f"SELECT {', '.join(selected)} FROM session{where}", params
+        ).fetchall()
         rows = [row for row in rows if _opencode_row_matches_candidates(row, candidates)]
         rows = _limit_candidate_rows(rows, candidates)
         missing_model_session_ids = {
             row["id"].strip()
             for row in rows
             if isinstance(row["id"], str)
-            and ("model" not in set(row.keys()) or not opencode_model_metadata(row["model"]))
+            and ("model" not in selected_set or not opencode_model_metadata(row["model"]))
         }
         message_models = load_opencode_message_models(
             conn, tables, missing_model_session_ids
@@ -284,7 +301,6 @@ def extract_opencode_db_sessions(
 
     records: list[SessionRecord] = []
     for row in rows:
-        row_keys = set(row.keys())
         session_id = _row_session_id(row)
         if session_id is None:
             continue
@@ -292,22 +308,22 @@ def extract_opencode_db_sessions(
         cwd = _row_normalized_cwd(row)
 
         metadata: dict[str, Any] = {}
-        title = row["title"] if "title" in row_keys else None
+        title = row["title"] if "title" in selected_set else None
         if isinstance(title, str) and title.strip():
             metadata["title"] = title.strip()
-        agent = row["agent"] if "agent" in row_keys else None
+        agent = row["agent"] if "agent" in selected_set else None
         if isinstance(agent, str) and agent.strip():
             metadata["agent"] = agent.strip()
-        if "model" in row_keys:
+        if "model" in selected_set:
             metadata.update(opencode_model_metadata(row["model"]))
         if not metadata.get("model"):
             metadata.update(message_models.get(session_id.strip(), {}))
 
         updated = (
-            db_timestamp(row["time_updated"]) if "time_updated" in row_keys else None
+            db_timestamp(row["time_updated"]) if "time_updated" in selected_set else None
         )
         created = (
-            db_timestamp(row["time_created"]) if "time_created" in row_keys else None
+            db_timestamp(row["time_created"]) if "time_created" in selected_set else None
         )
         records.append(
             SessionRecord(

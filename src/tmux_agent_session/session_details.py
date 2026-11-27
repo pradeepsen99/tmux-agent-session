@@ -26,15 +26,23 @@ def _excerpt(value: str) -> str:
     return value[:MAX_TEXT_CHARS] + "\n… [truncated]"
 
 
-def _object(raw: str) -> dict[str, Any]:
+def _object(raw: str | bytes) -> dict[str, Any]:
     try:
         value = json.loads(raw)
     except (ValueError, TypeError):
-        return {}
+        if isinstance(raw, bytes):
+            try:
+                value = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, TypeError):
+                return {}
+        else:
+            return {}
     return value if isinstance(value, dict) else {}
 
 
-def _reverse_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+def _reverse_jsonl(
+    path: Path, markers: tuple[bytes, ...] | None = None
+) -> Iterator[dict[str, Any]]:
     """Read newest entries first without loading a whole transcript."""
     try:
         with path.open("rb") as stream:
@@ -47,22 +55,31 @@ def _reverse_jsonl(path: Path) -> Iterator[dict[str, Any]]:
                 lines = (stream.read(size) + remainder).split(b"\n")
                 remainder = lines[0]
                 for line in reversed(lines[1:]):
-                    item = _object(line.decode("utf-8", errors="replace"))
+                    if not line:
+                        continue
+                    if markers is not None and not any(m in line for m in markers):
+                        continue
+                    item = _object(line)
                     if item:
                         yield item
-            item = _object(remainder.decode("utf-8", errors="replace"))
-            if item:
-                yield item
+            if remainder and (markers is None or any(m in remainder for m in markers)):
+                item = _object(remainder)
+                if item:
+                    yield item
     except OSError:
         return
 
 
-def _forward_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+def _forward_jsonl(
+    path: Path, markers: tuple[bytes, ...] | None = None
+) -> Iterator[dict[str, Any]]:
     """Read oldest entries first, stopping as soon as the caller does."""
     try:
         with path.open("rb") as stream:
             for line in stream:
-                item = _object(line.decode("utf-8", errors="replace"))
+                if markers is not None and not any(m in line for m in markers):
+                    continue
+                item = _object(line)
                 if item:
                     yield item
     except OSError:
@@ -70,15 +87,19 @@ def _forward_jsonl(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def _conversation(
-    path: Path, message: Callable[[dict[str, Any]], tuple[str, str]]
+    path: Path,
+    message: Callable[[dict[str, Any]], tuple[str, str]],
+    *,
+    user_markers: tuple[bytes, ...] | None = None,
+    assistant_markers: tuple[bytes, ...] | None = None,
 ) -> dict[str, str]:
     """Find the first user prompt and the agent's most recent reply."""
     details: dict[str, str] = {}
-    for role, text in map(message, _forward_jsonl(path)):
+    for role, text in map(message, _forward_jsonl(path, markers=user_markers)):
         if role == "user" and text:
             details["original_prompt"] = _excerpt(text)
             break
-    for role, text in map(message, _reverse_jsonl(path)):
+    for role, text in map(message, _reverse_jsonl(path, markers=assistant_markers)):
         if role == "assistant" and text:
             details["last_agent_message"] = _excerpt(text)
             break
@@ -124,14 +145,23 @@ def _codex_details(rec: SessionRecord) -> dict[str, str]:
             details["recorded_branch"] = _text(git.get("branch"))
         break
     # Use the index belonging to this transcript, including custom Codex homes.
+    session_id_bytes = rec.session_id.encode("utf-8") if rec.session_id else None
     for parent in rec.path.parents:
         if parent.name == "sessions":
-            for entry in _reverse_jsonl(parent.parent / "session_index.jsonl"):
+            markers = (session_id_bytes,) if session_id_bytes else None
+            for entry in _reverse_jsonl(parent.parent / "session_index.jsonl", markers=markers):
                 if entry.get("id") == rec.session_id:
                     details["title"] = _text(entry.get("thread_name"))
                     break
             break
-    details.update(_conversation(rec.path, _codex_message))
+    details.update(
+        _conversation(
+            rec.path,
+            _codex_message,
+            user_markers=(b'"user_message"', b'"response_item"'),
+            assistant_markers=(b'"agent_message"', b'"response_item"'),
+        )
+    )
     return {key: value for key, value in details.items() if value}
 
 
@@ -169,7 +199,12 @@ def _claude_message(entry: dict[str, Any]) -> tuple[str, str]:
 def _claude_details(rec: SessionRecord) -> dict[str, str]:
     if rec.path is None:
         return {}
-    return _conversation(rec.path, _claude_message)
+    return _conversation(
+        rec.path,
+        _claude_message,
+        user_markers=(b'"user"',),
+        assistant_markers=(b'"assistant"',),
+    )
 
 
 def _agy_message(entry: dict[str, Any]) -> tuple[str, str]:
@@ -215,7 +250,12 @@ def _agy_details(rec: SessionRecord) -> dict[str, str]:
         return {}
     if rec.path.suffix == ".db":
         return _agy_db_details(rec.path, rec.session_id)
-    return _conversation(rec.path, _agy_message)
+    return _conversation(
+        rec.path,
+        _agy_message,
+        user_markers=(b'"USER_INPUT"',),
+        assistant_markers=(b'"PLANNER_RESPONSE"',),
+    )
 
 
 def _opencode_text(conn: sqlite3.Connection, message_id: str) -> str:
@@ -281,6 +321,62 @@ def _git(cwd: str, *args: str) -> str:
         return ""
 
 
+_DEFAULT_GIT = _git
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _git_from_filesystem(cwd: str) -> tuple[str, str] | None:
+    """Resolve (toplevel, branch) by reading ``.git/HEAD`` directly without spawning ``git``."""
+    try:
+        current = Path(cwd)
+        if not current.exists():
+            return None
+        if current.is_file():
+            current = current.parent
+    except OSError:
+        return None
+
+    git_dir: Path | None = None
+    toplevel: Path | None = None
+    for candidate in (current, *current.parents):
+        dot_git = candidate / ".git"
+        try:
+            if dot_git.is_dir():
+                toplevel = candidate
+                git_dir = dot_git
+                break
+            if dot_git.is_file():
+                pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if pointer.startswith("gitdir:"):
+                    raw_dir = pointer[7:].strip()
+                    resolved = Path(raw_dir)
+                    if not resolved.is_absolute():
+                        resolved = (candidate / resolved).resolve()
+                    toplevel = candidate
+                    git_dir = resolved
+                    break
+        except OSError:
+            return None
+
+    if toplevel is None or git_dir is None:
+        return ("", "")
+
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+    if head.startswith("ref: refs/heads/"):
+        branch = head[len("ref: refs/heads/") :]
+    elif head.startswith("ref: "):
+        branch = head[len("ref: ") :]
+    elif len(head) >= 7 and all(ch in _HEX_CHARS for ch in head):
+        branch = f"Detached HEAD ({head[:7]})"
+    else:
+        return None
+    return (str(toplevel), branch)
+
+
 def load_session_details(rec: SessionRecord) -> dict[str, str]:
     """Load only the selected session; missing storage or Git is harmless."""
     loader = {
@@ -293,13 +389,20 @@ def load_session_details(rec: SessionRecord) -> dict[str, str]:
     cwd = rec.cwd or (rec.matched_process.cwd if rec.matched_process else None)
     cwd = cwd or (rec.tmux_pane.pane_current_path if rec.tmux_pane else None)
     if cwd:
-        root = _git(cwd, "rev-parse", "--show-toplevel")
-        details.setdefault("project", Path(root or cwd).name)
-        if root:
-            branch = _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-            if not branch:
-                commit = _git(cwd, "rev-parse", "--short", "HEAD")
-                branch = f"Detached HEAD ({commit})" if commit else ""
+        fs_git = _git_from_filesystem(cwd) if _git is _DEFAULT_GIT else None
+        if fs_git is not None:
+            root, branch = fs_git
+            details.setdefault("project", Path(root or cwd).name)
             if branch:
                 details["git_branch"] = branch
+        else:
+            root = _git(cwd, "rev-parse", "--show-toplevel")
+            details.setdefault("project", Path(root or cwd).name)
+            if root:
+                branch = _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+                if not branch:
+                    commit = _git(cwd, "rev-parse", "--short", "HEAD")
+                    branch = f"Detached HEAD ({commit})" if commit else ""
+                if branch:
+                    details["git_branch"] = branch
     return details

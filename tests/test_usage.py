@@ -343,3 +343,63 @@ def test_picker_shows_usage_in_header_and_usage_tab() -> None:
             await pilot.press("q")
 
     asyncio.run(scenario())
+
+
+def test_usage_tracker_reuses_persistent_disk_cache_across_instances(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tmux_agent_session import usage as usage_mod
+
+    now = time.time()
+    claude_dir = tmp_path / "claude"
+    claude_dir.mkdir()
+    transcript = claude_dir / "session.jsonl"
+    transcript.write_text(
+        assistant_line("msg_1", now - 60, model="claude-opus-5-5", input_tokens=1_000, output_tokens=500) + "\n",
+        encoding="utf-8",
+    )
+
+    first = UsageTracker(claude_paths=[claude_dir]).report(now=now)
+    assert first.window.total_tokens == 1_500
+
+    # A brand new tracker instance should serve the unchanged file from disk cache.
+    monkeypatch.setattr(
+        usage_mod,
+        "read_usage_entries",
+        lambda _path: (_ for _ in ()).throw(AssertionError("should hit disk cache")),
+    )
+    second = UsageTracker(claude_paths=[claude_dir]).report(now=now)
+    assert second.window.total_tokens == 1_500
+    assert second.window.cost == pytest.approx(first.window.cost)
+
+
+def test_picker_defers_usage_until_initial_records_finish() -> None:
+    report = sample_report()
+    order: list[str] = []
+
+    def load_records() -> list[cli.SessionRecord]:
+        order.append("records")
+        return []
+
+    def load_usage() -> UsageReport:
+        order.append("usage")
+        return report
+
+    async def scenario() -> None:
+        app = cli.SessionPickerApp(
+            [],
+            records_callback=load_records,
+            details_callback=lambda _rec: {},
+            usage_callback=load_usage,
+        )
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert order == ["records", "usage"]
+            assert "2.5M tokens" in str(app.query_one("#usage").render())
+            await pilot.press("q")
+
+    asyncio.run(scenario())

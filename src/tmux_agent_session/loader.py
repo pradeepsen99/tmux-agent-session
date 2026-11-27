@@ -5,13 +5,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import ModuleType
+from . import processes as processes_mod
+from . import scoring as scoring_mod
 from .models import SessionRecord, SessionCandidates
 
 def build_records(args: argparse.Namespace, backend: ModuleType) -> list[SessionRecord]:
     opencode_dirs = args.opencode_dir or backend.DEFAULT_OPENCODE_DIRS
+    use_gated_enrichment = backend.detect_processes is processes_mod.detect_processes
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        processes_future = executor.submit(backend.detect_processes)
+        if use_gated_enrichment:
+            processes_future = executor.submit(processes_mod.detect_ps_processes)
+        else:
+            processes_future = executor.submit(backend.detect_processes)
         panes_future = executor.submit(backend.detect_tmux_panes)
         processes = processes_future.result()
         panes = panes_future.result()
@@ -20,6 +26,8 @@ def build_records(args: argparse.Namespace, backend: ModuleType) -> list[Session
         processes = [proc for proc in processes if proc.tool == args.tool]
 
     attached_processes = backend.tmux_attached_processes(processes, panes)
+    if use_gated_enrichment and attached_processes:
+        processes_mod.enrich_processes(attached_processes)
     backend.apply_tmux_pane_cwds(attached_processes, panes)
     processes_missing_cwd = [proc for proc in attached_processes if proc.cwd is None]
     if processes_missing_cwd:
@@ -77,8 +85,13 @@ def build_records(args: argparse.Namespace, backend: ModuleType) -> list[Session
             for future in futures:
                 records.extend(future.result())
 
-    for rec in records:
-        backend.score_session(rec, processes, args.active_minutes, args.recent_hours)
+    if backend.score_session is scoring_mod.score_session:
+        scoring_mod.score_sessions(
+            records, processes, args.active_minutes, args.recent_hours
+        )
+    else:
+        for rec in records:
+            backend.score_session(rec, processes, args.active_minutes, args.recent_hours)
 
     records = backend.add_process_only_records(records, processes)
     backend.attach_tmux_panes(records, panes)

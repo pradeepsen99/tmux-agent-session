@@ -449,7 +449,9 @@ class SessionPickerApp(App[int]):
         self.set_interval(AGE_REFRESH_SECONDS, self.refresh_ages)
         if self.records_callback is not None:
             self.action_refresh_records()
-        if self.usage_callback is not None:
+            if self.usage_callback is not None:
+                self.set_interval(USAGE_REFRESH_SECONDS, self.refresh_usage)
+        elif self.usage_callback is not None:
             self.refresh_usage()
             self.set_interval(USAGE_REFRESH_SECONDS, self.refresh_usage)
 
@@ -562,7 +564,6 @@ class SessionPickerApp(App[int]):
     def action_refresh_records(self) -> None:
         if self.records_callback is None:
             return
-        self.refresh_usage()
         self.load_generation += 1
         self.loading = True
         self.snapshot_valid = False
@@ -576,12 +577,14 @@ class SessionPickerApp(App[int]):
             if generation == self.load_generation:
                 self.loading = False
                 self.update_message("Could not refresh sessions. Press r to retry.")
+                self.refresh_usage()
             return
         if generation != self.load_generation:
             return
         self.loading = False
         self.snapshot_valid = True
         self.replace_records(records)
+        self.refresh_usage()
 
     def on_resize(self, event: Resize) -> None:
         self.apply_responsive_layout(event.size.width)

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from .models import BLANK_SESSION_TITLE, ProcessInfo, SessionRecord
 from .session_files import normalize_cwd
+from .tmux import capture_tmux_pane_preview, capture_tmux_pane_previews
 
 
 ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -46,7 +48,15 @@ def strip_ansi(text: str) -> str:
 def pane_requires_user_feedback(lines: list[str]) -> bool:
     """True only when the pane is showing a selection prompt for the user."""
     cleaned = _clean_lines(lines)
-    if not cleaned or _has_prompt_input_box(cleaned):
+    if not cleaned:
+        return False
+    return _pane_requires_user_feedback_cleaned(cleaned, _input_box_borders(cleaned))
+
+
+def _pane_requires_user_feedback_cleaned(
+    cleaned: list[str], box: tuple[int, int] | None
+) -> bool:
+    if not cleaned or _has_prompt_input_box(cleaned, box):
         return False
     tail = cleaned[-SELECTION_TAIL_LINES:]
     if any(DIALOG_FOOTER.match(line) for line in tail):
@@ -56,20 +66,21 @@ def pane_requires_user_feedback(lines: list[str]) -> bool:
     return sum(bool(OPTION_LINE.match(line)) for line in tail) >= 2
 
 
-def age_minutes(ts: float | None) -> float | None:
+def age_minutes(ts: float | None, now: float | None = None) -> float | None:
     if ts is None:
         return None
-    return max(0.0, (dt.datetime.now().timestamp() - ts) / 60.0)
+    current = dt.datetime.now().timestamp() if now is None else now
+    return max(0.0, (current - ts) / 60.0)
 
 
-def score_session(
+def _score_session_with_context(
     rec: SessionRecord,
-    processes: list[ProcessInfo],
+    matching: list[ProcessInfo],
     active_minutes: int,
     recent_hours: int,
+    normalized_cwds: dict[int, str | None] | None,
+    now: float,
 ) -> None:
-    matching = [p for p in processes if p.tool == rec.tool]
-
     for proc in matching:
         if rec.session_id and rec.session_id in proc.session_ids:
             rec.matched_process = proc
@@ -79,13 +90,20 @@ def score_session(
 
     if rec.matched_process is None and rec.cwd:
         for proc in matching:
-            if proc.cwd and normalize_cwd(proc.cwd) == rec.cwd:
+            if not proc.cwd:
+                continue
+            proc_cwd = (
+                normalized_cwds.get(proc.pid)
+                if normalized_cwds is not None
+                else normalize_cwd(proc.cwd)
+            )
+            if proc_cwd == rec.cwd:
                 rec.matched_process = proc
                 rec.score += 45
                 rec.reasons.append("cwd matched running process")
                 break
 
-    mins = age_minutes(rec.last_write)
+    mins = age_minutes(rec.last_write, now)
     if mins is not None:
         if mins <= active_minutes:
             rec.score += 35
@@ -112,6 +130,45 @@ def score_session(
         rec.status = "stale"
 
 
+def score_session(
+    rec: SessionRecord,
+    processes: list[ProcessInfo],
+    active_minutes: int,
+    recent_hours: int,
+) -> None:
+    matching = [p for p in processes if p.tool == rec.tool]
+    _score_session_with_context(
+        rec, matching, active_minutes, recent_hours, None, time.time()
+    )
+
+
+def score_sessions(
+    records: list[SessionRecord],
+    processes: list[ProcessInfo],
+    active_minutes: int,
+    recent_hours: int,
+) -> None:
+    """Batch-score records, normalizing each process cwd and grouping by tool once."""
+    if not records:
+        return
+    by_tool: dict[str, list[ProcessInfo]] = {}
+    normalized_cwds: dict[int, str | None] = {}
+    for proc in processes:
+        by_tool.setdefault(proc.tool, []).append(proc)
+        if proc.cwd:
+            normalized_cwds[proc.pid] = normalize_cwd(proc.cwd)
+    now = time.time()
+    for rec in records:
+        _score_session_with_context(
+            rec,
+            by_tool.get(rec.tool, []),
+            active_minutes,
+            recent_hours,
+            normalized_cwds,
+            now,
+        )
+
+
 def _clean_lines(lines: list[str]) -> list[str]:
     return [strip_ansi(line).rstrip() for line in lines if line.strip()]
 
@@ -124,28 +181,31 @@ def _input_box_borders(lines: list[str]) -> tuple[int, int] | None:
     return borders[-2], borders[-1]
 
 
-def _has_prompt_input_box(lines: list[str]) -> bool:
+def _has_prompt_input_box(
+    lines: list[str], box: tuple[int, int] | None = None
+) -> bool:
     """True when Claude Code's normal input box (not a dialog) is on screen.
 
     Claude Code swaps the input box for its question and permission dialogs, so
     a visible input box means nothing is waiting on the user, whatever the
     agent's last message says.
     """
-    box = _input_box_borders(lines)
+    if box is None:
+        box = _input_box_borders(lines)
     if box is None or box[1] - box[0] < 2:
         return False
     first = lines[box[0] + 1]
     return bool(PROMPT_INPUT_LINE.match(first)) and not SELECTED_OPTION_LINE.match(first)
 
 
-def pane_is_working(lines: list[str]) -> bool:
-    cleaned = _clean_lines(lines)
+def _pane_is_working_cleaned(
+    cleaned: list[str], box: tuple[int, int] | None
+) -> bool:
     if not cleaned:
         return False
     if any(WORKING_HINT.search(line) for line in cleaned[-ACTIVITY_TAIL_LINES:]):
         return True
 
-    box = _input_box_borders(cleaned)
     if box is None:
         return False
     top, bottom = box
@@ -159,6 +219,13 @@ def pane_is_working(lines: list[str]) -> bool:
     if any(BRAILLE_SPINNER_LINE.match(line) for line in agy_above):
         return True
     return any(BACKGROUND_AGENT_ROW.search(line) for line in cleaned[bottom + 1:])
+
+
+def pane_is_working(lines: list[str]) -> bool:
+    cleaned = _clean_lines(lines)
+    if not cleaned:
+        return False
+    return _pane_is_working_cleaned(cleaned, _input_box_borders(cleaned))
 
 
 def classify_pane_activity(
@@ -176,22 +243,38 @@ def classify_pane_activity(
     if not records_by_pane_id:
         return
 
-    previews_by_pane_id: dict[str, list[str]] = {}
-    max_workers = min(8, len(records_by_pane_id))
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(preview_callback, rec, limit): pane_id
-            for pane_id, rec in records_by_pane_id.items()
-        }
-        for future, pane_id in futures.items():
-            previews_by_pane_id[pane_id] = future.result()
+    previews_by_pane_id: dict[str, list[str]] | None = None
+    if preview_callback is capture_tmux_pane_preview:
+        previews_by_pane_id = capture_tmux_pane_previews(records_by_pane_id, limit)
+
+    if previews_by_pane_id is None:
+        previews_by_pane_id = {}
+        max_workers = min(8, len(records_by_pane_id))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(preview_callback, rec, limit): pane_id
+                for pane_id, rec in records_by_pane_id.items()
+            }
+            for future, pane_id in futures.items():
+                previews_by_pane_id[pane_id] = future.result()
+
+    # Analyze each pane's lines once even if multiple records share a pane.
+    pane_state: dict[str, tuple[bool, bool]] = {}
+    for pane_id, preview in previews_by_pane_id.items():
+        cleaned = _clean_lines(preview)
+        box = _input_box_borders(cleaned) if cleaned else None
+        needs_feedback = _pane_requires_user_feedback_cleaned(cleaned, box)
+        working = False if needs_feedback else _pane_is_working_cleaned(cleaned, box)
+        pane_state[pane_id] = (needs_feedback, working)
 
     for rec in records:
         if rec.tmux_pane is None:
             continue
-        preview = previews_by_pane_id.get(rec.tmux_pane.pane_id, [])
-        if not pane_requires_user_feedback(preview):
-            is_working = pane_is_working(preview) or (
+        needs_feedback, pane_working = pane_state.get(
+            rec.tmux_pane.pane_id, (False, False)
+        )
+        if not needs_feedback:
+            is_working = pane_working or (
                 rec.tool == "agy" and rec.metadata.get("run_state") == "running"
             )
             if rec.status == "active" and not is_working:

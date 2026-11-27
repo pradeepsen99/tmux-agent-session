@@ -7,7 +7,7 @@ def run_command(cmd: list[str]) -> str:
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         return result.stdout
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, OSError):
         return ""
 
 
@@ -27,7 +27,7 @@ class BackgroundCommand:
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
-        except FileNotFoundError:
+        except OSError:
             self._proc = None
             self._output = ""
 

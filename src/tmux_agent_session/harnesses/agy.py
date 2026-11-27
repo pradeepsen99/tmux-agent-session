@@ -104,11 +104,15 @@ def _latest_transcript_model(path: Path) -> str | None:
 
 
 def _cached_transcript_model(
-    cache: SessionCache, session_id: str, transcript_path: Path
+    cache: SessionCache,
+    session_id: str,
+    transcript_path: Path,
+    stamp: tuple[int, int, int, int] | None = None,
 ) -> str | None:
-    if not transcript_path.is_file():
+    if stamp is None:
+        stamp = fingerprint(transcript_path)
+    if stamp is None:
         return None
-    stamp = fingerprint(transcript_path)
     hit, cached = cache.read(transcript_path, stamp)
     if hit:
         model = cached.metadata.get("model") if cached is not None else None
@@ -259,7 +263,6 @@ def extract_agy_db_sessions(
             for column in (
                 "conversation_id",
                 "title",
-                "preview",
                 "last_modified_time",
                 "workspace_uris",
                 "status",
@@ -275,9 +278,26 @@ def extract_agy_db_sessions(
         if "conversation_id" not in selected:
             return []
 
+        where_clauses: list[str] = []
+        params: list[str] = []
+        if "parent_conversation_id" in selected:
+            where_clauses.append(
+                "(parent_conversation_id IS NULL OR TRIM(parent_conversation_id) = '')"
+            )
+        if (
+            candidates is not None
+            and candidates.session_ids
+            and not candidates.cwds
+        ):
+            placeholders = ", ".join("?" for _ in candidates.session_ids)
+            where_clauses.append(f"conversation_id IN ({placeholders})")
+            params.extend(candidates.session_ids)
+
+        where = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         order = " ORDER BY last_modified_time DESC" if "last_modified_time" in selected else ""
         rows = conn.execute(
-            f"SELECT {', '.join(selected)} FROM conversation_summaries{order}"
+            f"SELECT {', '.join(selected)} FROM conversation_summaries{where}{order}",
+            params,
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -291,35 +311,44 @@ def extract_agy_db_sessions(
     ]
     rows = _limit_candidate_rows(rows, candidates)
 
+    selected_set = set(selected)
     owned_cache = cache is None
     active_cache = cache or SessionCache("agy")
     records: list[SessionRecord] = []
     try:
         for row in rows:
-            row_keys = set(row.keys())
             session_id = _row_session_id(row)
             if session_id is None:
                 continue
 
             transcript = _transcript_path(root, session_id)
-            record_path = transcript if transcript.is_file() else db_path
+            transcript_stamp = fingerprint(transcript)
+            record_path = transcript if transcript_stamp is not None else db_path
             cwd = _row_cwd(row)
             last_write = (
                 parse_iso_timestamp(row["last_modified_time"])
-                if "last_modified_time" in row_keys
+                if "last_modified_time" in selected_set
                 else None
             )
             if last_write is None:
-                last_write = safe_mtime(record_path)
+                last_write = (
+                    transcript_stamp[3] / 1e9
+                    if transcript_stamp is not None
+                    else safe_mtime(record_path)
+                )
 
             metadata: dict[str, Any] = {}
-            title = row["title"] if "title" in row_keys else None
+            title = row["title"] if "title" in selected_set else None
             if isinstance(title, str) and title.strip():
                 metadata["title"] = title.strip()
             else:
                 metadata["title"] = BLANK_SESSION_TITLE
 
-            model = _cached_transcript_model(active_cache, session_id, transcript)
+            model = (
+                _cached_transcript_model(active_cache, session_id, transcript, transcript_stamp)
+                if transcript_stamp is not None
+                else None
+            )
             if model:
                 metadata["model"] = model
 
@@ -330,11 +359,11 @@ def extract_agy_db_sessions(
                 metadata["run_state"] = "idle"
                 metadata["status"] = "idle"
 
-            agent_name = row["agent_name"] if "agent_name" in row_keys else None
+            agent_name = row["agent_name"] if "agent_name" in selected_set else None
             if isinstance(agent_name, str) and agent_name.strip():
                 metadata["agent"] = agent_name.strip()
 
-            source = row["source"] if "source" in row_keys else None
+            source = row["source"] if "source" in selected_set else None
             if isinstance(source, str) and source.strip():
                 metadata["source"] = source.strip()
 

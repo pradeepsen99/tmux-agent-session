@@ -1,18 +1,23 @@
 """Rolling Claude Code and Antigravity (agy) token usage with estimated API cost from transcripts."""
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import json
+import os
+import sqlite3
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .session_cache import fingerprint
+from .session_cache import CACHE_ENABLED, fingerprint, resolve_cached_path
 
 
 USAGE_WINDOW_SECONDS = 24 * 60 * 60
 USAGE_HISTORY_DAYS = 14
+USAGE_CACHE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,7 @@ LONG_CONTEXT_PRICES: dict[str, tuple[int, ModelPrice]] = {
 FAST_MODE_MULTIPLIER = 2.0
 
 
+@lru_cache(maxsize=256)
 def _price_key(model: str) -> str | None:
     normalized = model.strip().lower().removeprefix("models/")
     matches = [key for key in MODEL_PRICES if normalized == key or normalized.startswith(key + "-")]
@@ -174,11 +180,13 @@ class UsageTotals:
         return self.input_tokens + self.cache_write_tokens + self.cache_read_tokens + self.output_tokens
 
     def add(self, entry: UsageEntry) -> None:
+        self._add_with_cost(entry, entry.cost())
+
+    def _add_with_cost(self, entry: UsageEntry, cost: float | None) -> None:
         self.input_tokens += entry.input_tokens
         self.cache_write_tokens += entry.cache_write_5m_tokens + entry.cache_write_1h_tokens
         self.cache_read_tokens += entry.cache_read_tokens
         self.output_tokens += entry.output_tokens
-        cost = entry.cost()
         if cost is None:
             self.unpriced_models.add(entry.model)
         else:
@@ -263,36 +271,188 @@ def read_agy_usage_entries(path: Path) -> dict[tuple[str, str], UsageEntry]:
     return entries
 
 
-def _recent_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
-    for base in base_paths:
+def _stamp_from_stat(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _scan_jsonl_recent(
+    directory: Path, cutoff: float
+) -> Iterable[tuple[Path, tuple[int, int, int, int]]]:
+    stack = [str(directory)]
+    while stack:
+        current = stack.pop()
         try:
-            paths = list(base.rglob("*.jsonl"))
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=True):
+                            st = entry.stat()
+                            if st.st_mtime >= cutoff:
+                                yield Path(entry.path), _stamp_from_stat(st)
+                    except OSError:
+                        continue
         except OSError:
             continue
-        for path in paths:
-            try:
-                if path.stat().st_mtime >= cutoff:
-                    yield path
-            except OSError:
-                continue
 
 
-def _recent_agy_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
-    """Yield recently modified agy transcript.jsonl files without traversing chunks or full copies."""
+def _recent_transcript_stamps(
+    base_paths: Iterable[Path], cutoff: float
+) -> Iterable[tuple[Path, tuple[int, int, int, int]]]:
+    for base in base_paths:
+        yield from _scan_jsonl_recent(base, cutoff)
+
+
+def _recent_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
+    for path, _stamp in _recent_transcript_stamps(base_paths, cutoff):
+        yield path
+
+
+def _recent_agy_transcript_stamps(
+    base_paths: Iterable[Path], cutoff: float
+) -> Iterable[tuple[Path, tuple[int, int, int, int]]]:
+    """Yield recently modified agy transcript.jsonl files with stat stamps without traversing chunks."""
     for base in base_paths:
         brain = base / "brain"
         root = brain if brain.is_dir() else base
         try:
-            children = list(root.iterdir())
+            with os.scandir(root) as it:
+                children = [entry.path for entry in it]
         except OSError:
             continue
         for child in children:
-            candidate = child / ".system_generated" / "logs" / "transcript.jsonl"
+            candidate_str = os.path.join(child, ".system_generated", "logs", "transcript.jsonl")
             try:
-                if candidate.stat().st_mtime >= cutoff:
-                    yield candidate
+                st = os.stat(candidate_str)
             except OSError:
                 continue
+            if st.st_mtime >= cutoff:
+                yield Path(candidate_str), _stamp_from_stat(st)
+
+
+def _recent_agy_transcripts(base_paths: Iterable[Path], cutoff: float) -> Iterable[Path]:
+    """Yield recently modified agy transcript.jsonl files without traversing chunks or full copies."""
+    for path, _stamp in _recent_agy_transcript_stamps(base_paths, cutoff):
+        yield path
+
+
+def _serialize_usage_entries(entries: dict[tuple[str, str], UsageEntry]) -> str:
+    return json.dumps(
+        [
+            [
+                key[0],
+                key[1],
+                e.timestamp,
+                e.model,
+                e.input_tokens,
+                e.cache_write_5m_tokens,
+                e.cache_write_1h_tokens,
+                e.cache_read_tokens,
+                e.output_tokens,
+                1 if e.fast else 0,
+                e.tool,
+            ]
+            for key, e in entries.items()
+        ],
+        separators=(",", ":"),
+    )
+
+
+def _deserialize_usage_entries(payload: str) -> dict[tuple[str, str], UsageEntry] | None:
+    try:
+        items = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(items, list):
+        return None
+    entries: dict[tuple[str, str], UsageEntry] = {}
+    try:
+        for row in items:
+            entries[(row[0], row[1])] = UsageEntry(
+                timestamp=row[2],
+                model=row[3],
+                input_tokens=row[4],
+                cache_write_5m_tokens=row[5],
+                cache_write_1h_tokens=row[6],
+                cache_read_tokens=row[7],
+                output_tokens=row[8],
+                fast=bool(row[9]),
+                tool=row[10],
+            )
+    except (IndexError, TypeError):
+        return None
+    return entries
+
+
+class _UsageDiskCache:
+    """Best-effort persistent SQLite cache of per-file parsed usage entries."""
+
+    def __init__(self) -> None:
+        self.conn: sqlite3.Connection | None = None
+        self.rows: dict[str, tuple[str, str]] = {}
+        self.pending: list[tuple[str, int, str, str]] = []
+        self.dir_cache: dict[str, str] = {}
+        if not CACHE_ENABLED.get():
+            return
+        base = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser()
+        try:
+            directory = base / "tmux-agent-session"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(directory / "metadata.sqlite3", timeout=0.05)
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS usage_entries "
+                "(path TEXT PRIMARY KEY, version INTEGER, fingerprint TEXT, payload TEXT)"
+            )
+            self.rows = {
+                path: (fp, payload)
+                for path, fp, payload in self.conn.execute(
+                    "SELECT path, fingerprint, payload FROM usage_entries WHERE version=?",
+                    (USAGE_CACHE_VERSION,),
+                )
+            }
+        except (OSError, sqlite3.Error):
+            self.close()
+
+    def read(
+        self, resolved_path: str, stamp_json: str
+    ) -> dict[tuple[str, str], UsageEntry] | None:
+        cached = self.rows.get(resolved_path)
+        if cached is None or cached[0] != stamp_json:
+            return None
+        return _deserialize_usage_entries(cached[1])
+
+    def write(
+        self,
+        path: Path,
+        resolved_path: str,
+        stamp: tuple[int, int, int, int],
+        stamp_json: str,
+        entries: dict[tuple[str, str], UsageEntry],
+    ) -> None:
+        if self.conn is None or fingerprint(path) != stamp:
+            return
+        self.pending.append(
+            (resolved_path, USAGE_CACHE_VERSION, stamp_json, _serialize_usage_entries(entries))
+        )
+
+    def close(self) -> None:
+        if self.conn is not None:
+            if self.pending:
+                try:
+                    with self.conn:
+                        self.conn.executemany(
+                            "INSERT OR REPLACE INTO usage_entries VALUES (?, ?, ?, ?)",
+                            self.pending,
+                        )
+                except sqlite3.Error:
+                    pass
+                self.pending.clear()
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+            self.conn = None
 
 
 @dataclass(frozen=True)
@@ -331,23 +491,52 @@ class UsageTracker:
     def _read_cached(
         self,
         path: Path,
+        stamp: tuple[int, int, int, int] | None,
         reader: Callable[[Path], dict[tuple[str, str], UsageEntry]],
         live_cache: dict[Path, tuple[tuple | None, dict[tuple[str, str], UsageEntry]]],
+        disk_cache: _UsageDiskCache | None = None,
     ) -> dict[tuple[str, str], UsageEntry]:
-        stamp = fingerprint(path)
+        if stamp is None:
+            stamp = fingerprint(path)
         cached = self.file_cache.get(path)
-        entries = cached[1] if cached is not None and stamp is not None and cached[0] == stamp else reader(path)
+        if cached is not None and stamp is not None and cached[0] == stamp:
+            entries = cached[1]
+        else:
+            entries = None
+            resolved_path: str | None = None
+            stamp_json: str | None = None
+            if disk_cache is not None and disk_cache.conn is not None and stamp is not None:
+                try:
+                    resolved_path = resolve_cached_path(path, disk_cache.dir_cache)
+                    stamp_json = f"[{stamp[0]}, {stamp[1]}, {stamp[2]}, {stamp[3]}]"
+                    entries = disk_cache.read(resolved_path, stamp_json)
+                except OSError:
+                    entries = None
+            if entries is None:
+                entries = reader(path)
+                if (
+                    disk_cache is not None
+                    and disk_cache.conn is not None
+                    and stamp is not None
+                    and resolved_path is not None
+                    and stamp_json is not None
+                ):
+                    disk_cache.write(path, resolved_path, stamp, stamp_json, entries)
         live_cache[path] = (stamp, entries)
         return entries
 
     def _entries(self, cutoff: float) -> Iterable[UsageEntry]:
         merged: dict[tuple[str, str], UsageEntry] = {}
         live_cache: dict[Path, tuple[tuple | None, dict[tuple[str, str], UsageEntry]]] = {}
-        for path in _recent_transcripts(self.claude_paths, cutoff):
-            # Resumed or forked sessions copy earlier responses into new files.
-            merged.update(self._read_cached(path, read_usage_entries, live_cache))
-        for path in _recent_agy_transcripts(self.agy_paths, cutoff):
-            merged.update(self._read_cached(path, read_agy_usage_entries, live_cache))
+        disk_cache = _UsageDiskCache()
+        try:
+            for path, stamp in _recent_transcript_stamps(self.claude_paths, cutoff):
+                # Resumed or forked sessions copy earlier responses into new files.
+                merged.update(self._read_cached(path, stamp, read_usage_entries, live_cache, disk_cache))
+            for path, stamp in _recent_agy_transcript_stamps(self.agy_paths, cutoff):
+                merged.update(self._read_cached(path, stamp, read_agy_usage_entries, live_cache, disk_cache))
+        finally:
+            disk_cache.close()
         self.file_cache = live_cache
         return merged.values()
 
@@ -355,25 +544,51 @@ class UsageTracker:
         now = time.time() if now is None else now
         window_start = now - self.window_seconds
         today = dt.datetime.fromtimestamp(now).date()
-        first_day = today - dt.timedelta(days=max(1, self.history_days) - 1)
-        history_start = dt.datetime.combine(first_day, dt.time()).timestamp()
+        num_days = max(1, self.history_days)
+        first_day = today - dt.timedelta(days=num_days - 1)
+        day_list = [
+            DailyUsage(first_day + dt.timedelta(days=offset), UsageTotals())
+            for offset in range(num_days)
+        ]
+        # Exact local midnight boundaries (handles DST 23h/25h days accurately).
+        boundaries = [
+            dt.datetime.combine(first_day + dt.timedelta(days=offset), dt.time()).timestamp()
+            for offset in range(num_days + 1)
+        ]
+        history_start = boundaries[0]
+        history_end = boundaries[-1]
 
         window = UsageTotals()
         window_tools: dict[str, UsageTotals] = {}
-        days = {
-            first_day + dt.timedelta(days=offset): DailyUsage(first_day + dt.timedelta(days=offset), UsageTotals())
-            for offset in range((today - first_day).days + 1)
-        }
         for entry in self._entries(min(window_start, history_start)):
-            if entry.timestamp >= window_start:
-                window.add(entry)
-                window_tools.setdefault(entry.tool, UsageTotals()).add(entry)
-            day = days.get(dt.datetime.fromtimestamp(entry.timestamp).date())
+            ts = entry.timestamp
+            in_window = ts >= window_start
+            day: DailyUsage | None = None
+            if history_start <= ts < history_end:
+                day = day_list[bisect.bisect_right(boundaries, ts) - 1]
+            if not in_window and day is None:
+                continue
+            cost = entry.cost()
+            if in_window:
+                window._add_with_cost(entry, cost)
+                tool_totals = window_tools.get(entry.tool)
+                if tool_totals is None:
+                    tool_totals = UsageTotals()
+                    window_tools[entry.tool] = tool_totals
+                tool_totals._add_with_cost(entry, cost)
             if day is not None:
-                day.totals.add(entry)
-                day.models.setdefault(entry.model, UsageTotals()).add(entry)
-                day.tools.setdefault(entry.tool, UsageTotals()).add(entry)
-        return UsageReport(window, list(days.values()), window_tools)
+                day.totals._add_with_cost(entry, cost)
+                model_totals = day.models.get(entry.model)
+                if model_totals is None:
+                    model_totals = UsageTotals()
+                    day.models[entry.model] = model_totals
+                model_totals._add_with_cost(entry, cost)
+                day_tool_totals = day.tools.get(entry.tool)
+                if day_tool_totals is None:
+                    day_tool_totals = UsageTotals()
+                    day.tools[entry.tool] = day_tool_totals
+                day_tool_totals._add_with_cost(entry, cost)
+        return UsageReport(window, day_list, window_tools)
 
     def totals(self, now: float | None = None) -> UsageTotals:
         return self.report(now).window

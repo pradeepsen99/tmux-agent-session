@@ -374,6 +374,46 @@ def test_build_records_excludes_sessions_without_tmux_panes(monkeypatch) -> None
     assert cli.build_records(args) == []
 
 
+def test_build_records_skips_enrichment_for_unattached_processes(
+    monkeypatch, fake_claude_agents
+) -> None:
+    from tmux_agent_session import processes
+
+    ps_output = "\n".join(
+        [
+            " 300 1 ttys099 00:06 claude",
+            " 500 1 ttys098 00:10 /usr/local/bin/agy",
+        ]
+    )
+    commands: list[list[str]] = []
+
+    def fake_run_command(cmd: list[str]) -> str:
+        commands.append(cmd)
+        if cmd[0] == "ps":
+            return ps_output
+        raise AssertionError(f"unexpected subprocess for unattached process: {cmd}")
+
+    monkeypatch.setattr(processes, "run_command", fake_run_command)
+    monkeypatch.setattr(cli, "detect_tmux_panes", lambda: [])
+    monkeypatch.setattr(cli, "load_sessions", lambda _tool, _paths, _candidates=None: [])
+
+    args = argparse.Namespace(
+        tool="all",
+        codex_dir=cli.DEFAULT_CODEX_DIR,
+        opencode_dir=[],
+        cursor_dir=cli.DEFAULT_CURSOR_DIR,
+        claude_dir=cli.DEFAULT_CLAUDE_DIR,
+        agy_dir=cli.DEFAULT_AGY_DIR,
+        active_minutes=10,
+        recent_hours=12,
+        include_stale=False,
+    )
+
+    assert cli.build_records(args) == []
+    assert fake_claude_agents.commands == []
+    assert [cmd[0] for cmd in commands] == ["ps"]
+
+
 def test_main_prints_table_and_reasons(monkeypatch, capsys) -> None:
     rec = cli.SessionRecord(
         tool="codex",

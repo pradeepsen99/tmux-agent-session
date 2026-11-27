@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .commands import BackgroundCommand, run_command, start_command
@@ -109,6 +110,8 @@ def get_cwds(pids: list[int]) -> dict[int, str]:
     output = run_command(
         [
             "lsof",
+            "-n",
+            "-P",
             "-a",
             "-p",
             ",".join(str(pid) for pid in unresolved),
@@ -145,6 +148,46 @@ def extract_session_ids(command: str) -> list[str]:
             if candidate not in found:
                 found.append(candidate)
     return found
+
+
+def detect_ps_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
+    """Detect candidate agent processes from ``ps`` without running external enrichers."""
+    return _parse_ps_processes(
+        run_command(["ps", "-axo", "pid=,ppid=,tty=,etime=,command="]),
+        resolve_cwd=resolve_cwd,
+        ignored_pid=None,
+    )
+
+
+def enrich_processes(processes: list[ProcessInfo]) -> None:
+    """Enrich Claude and agy processes with live session ids, concurrently when both exist."""
+    has_claude = any(proc.tool == "claude" for proc in processes)
+    has_agy = any(proc.tool == "agy" for proc in processes)
+    if not has_claude and not has_agy:
+        return
+
+    if has_claude and has_agy:
+        claude_agents = start_command(CLAUDE_AGENTS_COMMAND)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                claude_future = executor.submit(
+                    enrich_claude_sessions, processes, claude_agents
+                )
+                agy_future = executor.submit(enrich_agy_sessions, processes)
+                claude_future.result()
+                agy_future.result()
+        finally:
+            claude_agents.cancel()
+        return
+
+    if has_claude:
+        claude_agents = start_command(CLAUDE_AGENTS_COMMAND)
+        try:
+            enrich_claude_sessions(processes, claude_agents)
+        finally:
+            claude_agents.cancel()
+    else:
+        enrich_agy_sessions(processes)
 
 
 def detect_processes(resolve_cwd: bool = False) -> list[ProcessInfo]:
@@ -367,6 +410,8 @@ def get_agy_session_ids(pids: list[int]) -> dict[int, str]:
     output = run_command(
         [
             "lsof",
+            "-n",
+            "-P",
             "-a",
             "-p",
             ",".join(str(pid) for pid in unresolved),

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -32,11 +33,6 @@ from .formatting import (
     truncate,
 )
 from .harnesses import load_sessions as _load_harness_sessions
-from .harnesses.agy import DEFAULT_AGY_DIR, extract_agy_db_sessions
-from .harnesses.claude import DEFAULT_CLAUDE_DIR, extract_claude_session
-from .harnesses.codex import DEFAULT_CODEX_DIR, extract_codex_session
-from .harnesses.cursor import DEFAULT_CURSOR_DIR, extract_cursor_session
-from .harnesses.opencode import DEFAULT_OPENCODE_DIRS, extract_opencode_sessions
 from .models import ProcessInfo, SessionCandidates, SessionRecord, TmuxPane
 from .processes import (
     SESSION_ID_PATTERNS,
@@ -75,7 +71,35 @@ from .tmux import (
     focus_tmux_pane,
     tmux_target,
 )
-from .usage import ClaudeUsageTracker, UsageTracker
+
+
+def _user_path(path: str) -> Path:
+    return Path(os.path.expandvars(path)).expanduser()
+
+
+DEFAULT_CODEX_DIR = Path("~/.codex/sessions").expanduser()
+DEFAULT_OPENCODE_DIRS = [
+    _user_path("~/.local/share/opencode/opencode.db"),
+    _user_path("~/Library/Application Support/opencode/opencode.db"),
+    _user_path("%APPDATA%/opencode/opencode.db"),
+    _user_path("~/.local/share/opencode/storage"),
+    _user_path("~/Library/Application Support/opencode/storage"),
+    _user_path("%APPDATA%/opencode/storage"),
+]
+DEFAULT_CURSOR_DIR = Path("~/.cursor/chats").expanduser()
+DEFAULT_CLAUDE_DIR = Path("~/.claude/projects").expanduser()
+DEFAULT_AGY_DIR = Path("~/.gemini/antigravity-cli").expanduser()
+
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "extract_agy_db_sessions": ("harnesses.agy", "extract_agy_db_sessions"),
+    "extract_claude_session": ("harnesses.claude", "extract_claude_session"),
+    "extract_codex_session": ("harnesses.codex", "extract_codex_session"),
+    "extract_cursor_session": ("harnesses.cursor", "extract_cursor_session"),
+    "extract_opencode_sessions": ("harnesses.opencode", "extract_opencode_sessions"),
+    "ClaudeUsageTracker": ("usage", "ClaudeUsageTracker"),
+    "UsageTracker": ("usage", "UsageTracker"),
+}
 
 
 _PICKER_EXPORTS = {
@@ -98,9 +122,19 @@ def _picker_attr(name: str):
     return getattr(picker, name)
 
 
+def _lazy_attr(name: str):
+    module_name, attr_name = _LAZY_EXPORTS[name]
+    from importlib import import_module
+
+    module = import_module(f".{module_name}", __package__)
+    return getattr(module, attr_name)
+
+
 def __getattr__(name: str):
     if name in _PICKER_EXPORTS:
         return _picker_attr(name)
+    if name in _LAZY_EXPORTS:
+        return _lazy_attr(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -284,7 +318,8 @@ def main() -> int:
     if args.pick:
         claude_paths = [args.claude_dir] if args.tool != "agy" else []
         agy_paths = [args.agy_dir] if args.tool != "claude" else []
-        usage = UsageTracker(claude_paths=claude_paths, agy_paths=agy_paths)
+        tracker_cls = globals().get("UsageTracker") or _lazy_attr("UsageTracker")
+        usage = tracker_cls(claude_paths=claude_paths, agy_paths=agy_paths)
         return run_picker(
             [], records_callback=lambda: build_records(args), usage_callback=usage.report, view=args.view
         )

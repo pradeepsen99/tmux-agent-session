@@ -42,6 +42,31 @@ def project_dir_name(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
+def _head_fields_from_lines(
+    lines: Iterable[bytes], max_lines: int = CLAUDE_HEAD_SCAN_LINES
+) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for index, raw_line in enumerate(lines):
+        if index >= max_lines:
+            break
+        missing = [key for key in CLAUDE_HEAD_KEY_MARKERS if key not in found]
+        if not missing:
+            break
+        if not any(CLAUDE_HEAD_KEY_MARKERS[key] in raw_line for key in missing):
+            continue
+        try:
+            entry = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        for key in missing:
+            value = _head_field_value(entry, key)
+            if value is not None:
+                found[key] = value
+    return found
+
+
 def _head_fields(
     path: Path, max_lines: int = CLAUDE_HEAD_SCAN_LINES
 ) -> dict[str, str]:
@@ -50,30 +75,11 @@ def _head_fields(
     Head lines can carry large tool results, so a line is only decoded when it
     mentions a field that is still missing, and the scan stops once all are found.
     """
-    found: dict[str, str] = {}
     try:
         with path.open("rb") as f:
-            for index, raw_line in enumerate(f):
-                if index >= max_lines:
-                    break
-                missing = [key for key in CLAUDE_HEAD_KEY_MARKERS if key not in found]
-                if not missing:
-                    break
-                if not any(CLAUDE_HEAD_KEY_MARKERS[key] in raw_line for key in missing):
-                    continue
-                try:
-                    entry = json.loads(raw_line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                for key in missing:
-                    value = _head_field_value(entry, key)
-                    if value is not None:
-                        found[key] = value
+            return _head_fields_from_lines(f, max_lines=max_lines)
     except OSError:
-        pass
-    return found
+        return {}
 
 
 def _head_field_value(entry: dict[str, Any], key: str) -> str | None:
@@ -136,7 +142,40 @@ def _latest_ai_title(path: Path) -> str | None:
 def extract_claude_session(
     path: Path, candidates: SessionCandidates | None = None
 ) -> SessionRecord | None:
-    fields = _head_fields(path)
+    fields: dict[str, str] = {}
+    latest_title: str | None = None
+    last_write: float | None = None
+    try:
+        with path.open("rb") as f:
+            st = os.fstat(f.fileno())
+            last_write = st.st_mtime
+            if st.st_size <= CLAUDE_TAIL_BLOCK_BYTES:
+                lines = f.read().split(b"\n")
+                fields = _head_fields_from_lines(lines)
+                for line in reversed(lines):
+                    latest_title = _ai_title_from_line(line)
+                    if latest_title is not None:
+                        break
+            else:
+                fields = _head_fields_from_lines(f)
+                pos = st.st_size
+                limit = max(0, pos - CLAUDE_TAIL_MAX_BYTES)
+                carry = b""
+                while pos > limit:
+                    start = max(limit, pos - CLAUDE_TAIL_BLOCK_BYTES)
+                    f.seek(start)
+                    lines = (f.read(pos - start) + carry).split(b"\n")
+                    pos = start
+                    carry = lines.pop(0) if pos > 0 else b""
+                    for line in reversed(lines):
+                        latest_title = _ai_title_from_line(line)
+                        if latest_title is not None:
+                            break
+                    if latest_title is not None:
+                        break
+    except OSError:
+        return None
+
     session_id = fields.pop("sessionId", None)
     cwd = fields.pop("cwd", None)
     metadata: dict[str, Any] = {
@@ -146,7 +185,6 @@ def extract_claude_session(
     if session_id is None and cwd is None:
         return None
 
-    latest_title = _latest_ai_title(path)
     if latest_title is not None:
         metadata["title"] = latest_title
     # Claude writes an ai-title once a real prompt arrives, so none means blank.
@@ -156,7 +194,7 @@ def extract_claude_session(
         tool="claude",
         session_id=session_id or path.stem,
         path=path,
-        last_write=safe_mtime(path),
+        last_write=last_write,
         cwd=normalize_cwd(cwd),
         metadata=metadata,
     )

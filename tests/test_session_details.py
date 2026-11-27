@@ -204,3 +204,43 @@ def test_git_timeout_is_harmless(monkeypatch) -> None:
 def test_long_messages_are_explicitly_truncated() -> None:
     result = details._excerpt("x" * (details.MAX_TEXT_CHARS + 1))
     assert result.endswith("… [truncated]")
+
+
+def test_git_details_read_dot_git_directly_without_subprocess(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        details.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("git subprocess should not run")),
+    )
+
+    repo = tmp_path / "my-repo"
+    sub = repo / "src" / "pkg"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/fast\n", encoding="utf-8")
+
+    rec = record(None)
+    rec.cwd = str(sub)
+    assert details.load_session_details(rec) == {"project": "my-repo", "git_branch": "feat/fast"}
+
+    # Detached HEAD
+    (repo / ".git" / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+    assert details.load_session_details(rec) == {
+        "project": "my-repo",
+        "git_branch": "Detached HEAD (0123456)",
+    }
+
+    # Git worktree .git file pointer
+    wt_gitdir = tmp_path / "actual-gitdir"
+    wt_gitdir.mkdir()
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/worktree-branch\n", encoding="utf-8")
+    wt = tmp_path / "wt-repo"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    rec.cwd = str(wt)
+    assert details.load_session_details(rec) == {
+        "project": "wt-repo",
+        "git_branch": "worktree-branch",
+    }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import uuid
 
 from .commands import run_command
 from .models import SessionRecord, TmuxPane
@@ -96,21 +97,25 @@ def focus_tmux_pane(rec: SessionRecord) -> bool:
     if rec.tmux_pane is None:
         return False
 
-    commands = [
-        ["tmux", "switch-client", "-t", rec.tmux_pane.session_name],
-        [
-            "tmux",
-            "select-window",
-            "-t",
-            f"{rec.tmux_pane.session_name}:{rec.tmux_pane.window_index}",
-        ],
-        ["tmux", "select-pane", "-t", rec.tmux_pane.pane_id],
+    cmd = [
+        "tmux",
+        "switch-client",
+        "-t",
+        rec.tmux_pane.session_name,
+        ";",
+        "select-window",
+        "-t",
+        f"{rec.tmux_pane.session_name}:{rec.tmux_pane.window_index}",
+        ";",
+        "select-pane",
+        "-t",
+        rec.tmux_pane.pane_id,
     ]
-    for cmd in commands:
+    try:
         result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            return False
-    return True
+    except OSError:
+        return False
+    return result.returncode == 0
 
 
 def capture_tmux_pane_preview(rec: SessionRecord, limit: int = 12) -> list[str]:
@@ -141,3 +146,64 @@ def capture_tmux_pane_preview(rec: SessionRecord, limit: int = 12) -> list[str]:
     if len(lines) > limit:
         lines = lines[-limit:]
     return lines
+
+
+def capture_tmux_pane_previews(
+    records_by_pane_id: dict[str, SessionRecord], limit: int = 30
+) -> dict[str, list[str]] | None:
+    """Capture previews for multiple panes in one ``tmux`` invocation.
+
+    Returns ``None`` if the batched command fails (e.g. a pane disappeared
+    mid-capture) so the caller can fall back to per-pane captures.
+    """
+    if not records_by_pane_id:
+        return {}
+    if len(records_by_pane_id) == 1:
+        pane_id, rec = next(iter(records_by_pane_id.items()))
+        return {pane_id: capture_tmux_pane_preview(rec, limit)}
+
+    marker = f"__TAS_PANE_{uuid.uuid4().hex}__"
+    start_line = f"-{max(1, limit)}"
+    cmd: list[str] = ["tmux"]
+    for index, pane_id in enumerate(records_by_pane_id):
+        if index:
+            cmd.append(";")
+        cmd.extend(
+            [
+                "display-message",
+                "-p",
+                f"{marker}:{pane_id}",
+                ";",
+                "capture-pane",
+                "-p",
+                "-e",
+                "-t",
+                pane_id,
+                "-S",
+                start_line,
+            ]
+        )
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+
+    prefix = f"{marker}:"
+    previews: dict[str, list[str]] = {pane_id: [] for pane_id in records_by_pane_id}
+    current_pane: str | None = None
+    for raw_line in result.stdout.splitlines():
+        if raw_line.startswith(prefix):
+            pane_id = raw_line[len(prefix) :]
+            if pane_id in previews:
+                current_pane = pane_id
+                continue
+        if current_pane is not None:
+            previews[current_pane].append(raw_line.rstrip())
+
+    for pane_id, lines in previews.items():
+        if len(lines) > limit:
+            previews[pane_id] = lines[-limit:]
+    return previews
